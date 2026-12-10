@@ -1,6 +1,7 @@
 
 ---
-- name: Configure FortiGate hostname from firewalls.vars
+- name: Configure FortiGate hostname dynamically from NetBox inventory
+
   hosts: all
   connection: local
   gather_facts: false
@@ -23,51 +24,67 @@
 
   tasks:
 
-    # =========================================================
-    # 1. NetBox provides the actual device serial number
-    # =========================================================
+    # --------------------------------------------------
+    # STEP 1 - Inspect NetBox inventory information
+    # --------------------------------------------------
 
-    - name: Display NetBox device information
+    - name: Display NetBox inventory information
       ansible.builtin.debug:
         msg:
-          - "NetBox serial: {{ netbox_serial | default('UNDEFINED') }}"
+          - "Inventory hostname: {{ inventory_hostname }}"
+          - "NetBox serial: {{ serial | default('UNDEFINED') }}"
+          - "NetBox asset tag: {{ asset_tag | default('UNDEFINED') }}"
+          - "NetBox device ID: {{ id | default('UNDEFINED') }}"
 
-    # =========================================================
-    # 2. Validate NetBox serial input
-    # =========================================================
+    - name: Display available inventory variable names
+      ansible.builtin.debug:
+        msg: >-
+          Available variables:
+          {{
+            hostvars[inventory_hostname]
+            | dict2items
+            | map(attribute='key')
+            | list
+          }}
+
+    # --------------------------------------------------
+    # STEP 2 - Extract serial dynamically from NetBox
+    # --------------------------------------------------
+
+    - name: Extract NetBox serial
+      ansible.builtin.set_fact:
+        netbox_serial: "{{ serial | default('') | string | trim }}"
 
     - name: Validate NetBox serial
       ansible.builtin.assert:
         that:
-          - netbox_serial is defined
-          - netbox_serial | string | trim | length > 0
+          - netbox_serial | length > 0
         fail_msg: >-
-          NetBox serial is missing.
-          Pass the actual NetBox serial field as netbox_serial.
-      no_log: false
+          NetBox serial is missing from the dynamic inventory.
+          Check the inventory variables displayed in the previous task.
+          Do not use asset_tag as a replacement for serial.
 
-    # =========================================================
-    # 3. Find firewall in firewalls.vars
-    # =========================================================
+    - name: Display extracted NetBox serial
+      ansible.builtin.debug:
+        msg:
+          - "NetBox device: {{ inventory_hostname }}"
+          - "Extracted serial: {{ netbox_serial }}"
+          - "Asset tag: {{ asset_tag | default('UNDEFINED') }}"
 
-    - name: Find firewall configuration in firewalls.vars
+    # --------------------------------------------------
+    # STEP 3 - Find matching firewall in firewalls.vars
+    # --------------------------------------------------
+
+    - name: Find firewall configuration
       ansible.builtin.set_fact:
         selected_firewall: >-
           {{
             firewalls
-            | selectattr(
-                'serial',
-                'equalto',
-                netbox_serial | string | trim
-              )
+            | selectattr('serial', 'equalto', netbox_serial)
             | list
             | first
             | default({})
           }}
-
-    # =========================================================
-    # 4. Validate matching firewall configuration
-    # =========================================================
 
     - name: Validate firewall configuration
       ansible.builtin.assert:
@@ -76,17 +93,10 @@
           - selected_firewall.serial is defined
           - selected_firewall.management_ip is defined
           - selected_firewall.hostname is defined
-          - selected_firewall.management_ip | length > 0
-          - selected_firewall.hostname | length > 0
-
         fail_msg: >-
-          Serial {{ netbox_serial }}
-          was not found in firewalls.vars, or the matching
-          firewall is missing hostname/management_ip.
-
-    # =========================================================
-    # 5. Display selected firewall configuration
-    # =========================================================
+          No matching firewall configuration was found in
+          firewalls.vars for NetBox serial {{ netbox_serial }}.
+          Check the serial, management_ip and hostname fields.
 
     - name: Display selected firewall configuration
       ansible.builtin.debug:
@@ -94,15 +104,16 @@
           - "=========================================="
           - "Firewall configuration"
           - "=========================================="
-          - "NetBox serial        : {{ netbox_serial }}"
-          - "Matched serial       : {{ selected_firewall.serial }}"
-          - "Management IP        : {{ selected_firewall.management_ip }}"
-          - "Target hostname      : {{ selected_firewall.hostname }}"
+          - "NetBox device       : {{ inventory_hostname }}"
+          - "NetBox serial       : {{ netbox_serial }}"
+          - "Matched serial      : {{ selected_firewall.serial }}"
+          - "Management IP       : {{ selected_firewall.management_ip }}"
+          - "Target hostname     : {{ selected_firewall.hostname }}"
           - "=========================================="
 
-    # =========================================================
-    # 6. Verify SSH connectivity
-    # =========================================================
+    # --------------------------------------------------
+    # STEP 4 - Verify FortiGate SSH connectivity
+    # --------------------------------------------------
 
     - name: Verify SSH connectivity
       ansible.builtin.wait_for:
@@ -111,9 +122,9 @@
         state: started
         timeout: 10
 
-    # =========================================================
-    # 7. Connect to FortiGate and change hostname
-    # =========================================================
+    # --------------------------------------------------
+    # STEP 5 - Configure FortiGate hostname
+    # --------------------------------------------------
 
     - name: Change FortiGate hostname
       ansible.builtin.expect:
@@ -123,7 +134,6 @@
           {{ fortigate_user }}@{{ selected_firewall.management_ip }}
 
         responses:
-
           '(?i)are you sure you want to continue connecting':
             - "yes"
 
@@ -142,18 +152,20 @@
       register: hostname_change
       no_log: true
 
-    # =========================================================
-    # 8. Display operation result
-    # =========================================================
+    # --------------------------------------------------
+    # STEP 6 - Display execution result
+    # --------------------------------------------------
 
-    - name: Display hostname change result
+    - name: Display hostname configuration result
       ansible.builtin.debug:
         msg:
           - "=========================================="
           - "Hostname configuration completed"
           - "=========================================="
-          - "Serial        : {{ selected_firewall.serial }}"
-          - "Management IP : {{ selected_firewall.management_ip }}"
-          - "Hostname      : {{ selected_firewall.hostname }}"
-          - "Return code   : {{ hostname_change.rc | default('N/A') }}"
+          - "NetBox device  : {{ inventory_hostname }}"
+          - "Serial         : {{ netbox_serial }}"
+          - "Management IP  : {{ selected_firewall.management_ip }}"
+          - "Hostname       : {{ selected_firewall.hostname }}"
+          - "Return code    : {{ hostname_change.rc | default('N/A') }}"
+          - "Changed        : {{ hostname_change.changed | default(false) }}"
           - "=========================================="
