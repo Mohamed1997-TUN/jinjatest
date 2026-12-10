@@ -1,3 +1,4 @@
+
 ---
 - name: Configure FortiGate hostname from firewalls.vars
   hosts: all
@@ -23,16 +24,30 @@
   tasks:
 
     # =========================================================
-    # 1. NetBox provides ONLY the serial number
+    # 1. NetBox provides the actual device serial number
     # =========================================================
 
-    - name: Display NetBox serial
+    - name: Display NetBox device information
       ansible.builtin.debug:
         msg:
-          - "NetBox asset_tag (serial): {{ asset_tag | default('UNDEFINED') }}"
+          - "NetBox serial: {{ netbox_serial | default('UNDEFINED') }}"
 
     # =========================================================
-    # 2. Find the firewall in firewalls.vars
+    # 2. Validate NetBox serial input
+    # =========================================================
+
+    - name: Validate NetBox serial
+      ansible.builtin.assert:
+        that:
+          - netbox_serial is defined
+          - netbox_serial | string | trim | length > 0
+        fail_msg: >-
+          NetBox serial is missing.
+          Pass the actual NetBox serial field as netbox_serial.
+      no_log: false
+
+    # =========================================================
+    # 3. Find firewall in firewalls.vars
     # =========================================================
 
     - name: Find firewall configuration in firewalls.vars
@@ -43,7 +58,7 @@
             | selectattr(
                 'serial',
                 'equalto',
-                asset_tag | default('')
+                netbox_serial | string | trim
               )
             | list
             | first
@@ -51,7 +66,7 @@
           }}
 
     # =========================================================
-    # 3. Validate the serial match
+    # 4. Validate matching firewall configuration
     # =========================================================
 
     - name: Validate firewall configuration
@@ -61,14 +76,16 @@
           - selected_firewall.serial is defined
           - selected_firewall.management_ip is defined
           - selected_firewall.hostname is defined
+          - selected_firewall.management_ip | length > 0
+          - selected_firewall.hostname | length > 0
 
         fail_msg: >-
-          Serial {{ asset_tag | default('UNDEFINED') }}
+          Serial {{ netbox_serial }}
           was not found in firewalls.vars, or the matching
           firewall is missing hostname/management_ip.
 
     # =========================================================
-    # 4. Display the configuration obtained from firewalls.vars
+    # 5. Display selected firewall configuration
     # =========================================================
 
     - name: Display selected firewall configuration
@@ -77,14 +94,14 @@
           - "=========================================="
           - "Firewall configuration"
           - "=========================================="
-          - "NetBox serial        : {{ asset_tag }}"
+          - "NetBox serial        : {{ netbox_serial }}"
           - "Matched serial       : {{ selected_firewall.serial }}"
           - "Management IP        : {{ selected_firewall.management_ip }}"
           - "Target hostname      : {{ selected_firewall.hostname }}"
           - "=========================================="
 
     # =========================================================
-    # 5. Verify SSH connectivity using IP from firewalls.vars
+    # 6. Verify SSH connectivity
     # =========================================================
 
     - name: Verify SSH connectivity
@@ -95,7 +112,7 @@
         timeout: 10
 
     # =========================================================
-    # 6. Connect to FortiGate and change hostname
+    # 7. Connect to FortiGate and change hostname
     # =========================================================
 
     - name: Change FortiGate hostname
@@ -107,21 +124,12 @@
 
         responses:
 
-          # ---------------------------------------------------
-          # SSH host-key confirmation
-          # ---------------------------------------------------
           '(?i)are you sure you want to continue connecting':
             - "yes"
 
-          # ---------------------------------------------------
-          # SSH password
-          # ---------------------------------------------------
           '(?i)password:':
             - "{{ fortigate_password }}"
 
-          # ---------------------------------------------------
-          # FortiGate CLI prompt
-          # ---------------------------------------------------
           '(?m)[#>$]\s*$':
             - "config system global"
             - "set hostname {{ selected_firewall.hostname }}"
@@ -132,9 +140,10 @@
         echo: false
 
       register: hostname_change
+      no_log: true
 
     # =========================================================
-    # 7. Display operation result
+    # 8. Display operation result
     # =========================================================
 
     - name: Display hostname change result
@@ -147,5 +156,4 @@
           - "Management IP : {{ selected_firewall.management_ip }}"
           - "Hostname      : {{ selected_firewall.hostname }}"
           - "Return code   : {{ hostname_change.rc | default('N/A') }}"
-          - "Changed       : {{ hostname_change.changed | default(false) }}"
           - "=========================================="
