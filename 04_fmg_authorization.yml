@@ -1,10 +1,9 @@
 ---
-- name: Step 04 - Authorize multiple FortiGates into their assigned FortiManager ADOMs
+- name: Step 04 - Authorize FortiGates into their assigned FortiManager ADOMs
   hosts: all
   connection: local
   gather_facts: false
   serial: 1
-  any_errors_fatal: false
 
   vars_files:
     - vars/secrets.yml
@@ -14,14 +13,14 @@
   vars:
     fmg_api_url: "https://{{ fortimanager_host }}/jsonrpc"
     fmg_validate_certs: false
-    fmg_poll_retries: 30
+    fmg_poll_retries: 36
     fmg_poll_delay: 5
 
   tasks:
     # =========================================================
-    # 1. VALIDATE INPUTS AND MAP THIS INVENTORY HOST TO SOURCE
+    # 1. INPUT VALIDATION AND FIREWALL LOOKUP
     # =========================================================
-    - name: Validate FortiManager connection variables
+    - name: Validate FortiManager and source-of-truth variables
       ansible.builtin.assert:
         that:
           - fortimanager_host is defined
@@ -30,12 +29,13 @@
           - fortimanager_password is defined
           - firewalls is defined
           - firewalls is sequence
+          - firewalls is not string
         fail_msg: >-
-          Missing FortiManager connection variables or the firewalls
+          Missing FortiManager connection variables or invalid firewalls
           source-of-truth. Check vars/fortimanager.vars,
           vars/firewalls.vars, and vars/secrets.yml.
 
-    - name: Read serial number from this inventory host
+    - name: Read serial number from inventory host
       ansible.builtin.set_fact:
         netbox_device_serial: >-
           {{
@@ -46,16 +46,15 @@
             | trim
           }}
 
-    - name: Require a serial number in the inventory
+    - name: Require inventory serial number
       ansible.builtin.assert:
         that:
           - netbox_device_serial | length > 0
         fail_msg: >-
-          Host {{ inventory_hostname }} has no serial, serial_number,
-          or ansible_net_serialnum variable. Authorization is stopped
-          because device matching must be serial-based.
+          Inventory host {{ inventory_hostname }} has no serial,
+          serial_number, or ansible_net_serialnum variable.
 
-    - name: Match exactly one firewall source-of-truth record by serial
+    - name: Match firewall source-of-truth record by serial
       ansible.builtin.set_fact:
         target_firewall_records: >-
           {{
@@ -69,17 +68,16 @@
             | list
           }}
 
-    - name: Require exactly one source-of-truth match
+    - name: Require exactly one firewall record
       ansible.builtin.assert:
         that:
           - target_firewall_records | length == 1
         fail_msg: >-
-          Inventory host {{ inventory_hostname }} has serial
-          {{ netbox_device_serial }}, which matched
+          Serial {{ netbox_device_serial }} matched
           {{ target_firewall_records | length }} records in firewalls.vars.
-          Ensure serial numbers are unique and match exactly.
+          Each serial must be unique.
 
-    - name: Set target firewall parameters
+    - name: Set firewall parameters
       ansible.builtin.set_fact:
         target_firewall: "{{ target_firewall_records[0] }}"
         target_serial: "{{ target_firewall_records[0].serial | string | trim }}"
@@ -87,10 +85,550 @@
         target_management_ip: "{{ target_firewall_records[0].management_ip | string | trim }}"
         target_adom: "{{ target_firewall_records[0].target_adom | string | trim }}"
 
-    - name: Validate required source-of-truth fields
+    - name: Validate required firewall fields
       ansible.builtin.assert:
         that:
           - target_serial | length > 0
           - target_hostname | length > 0
           - target_management_ip | length > 0
           - target_adom | length > 0
+        fail_msg: >-
+          The matching firewall record must contain serial, hostname,
+          management_ip, and target_adom.
+
+    - name: Display selected firewall
+      ansible.builtin.debug:
+        msg:
+          - "Inventory alias: {{ inventory_hostname }}"
+          - "FortiGate device name: {{ target_hostname }}"
+          - "Serial: {{ target_serial }}"
+          - "Management IP: {{ target_management_ip }}"
+          - "Destination ADOM: {{ target_adom }}"
+
+    # =========================================================
+    # 2. FORTIMANAGER LOGIN
+    # =========================================================
+    - name: Authenticate to FortiManager JSON-RPC API
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 1
+          method: exec
+          params:
+            - url: "/sys/login/user"
+              data:
+                user: "{{ fortimanager_user }}"
+                passwd: "{{ fortimanager_password }}"
+        status_code: 200
+      register: fmg_login
+      changed_when: false
+      no_log: true
+
+    - name: Save FortiManager session
+      ansible.builtin.set_fact:
+        fmg_session: "{{ fmg_login.json.session | default('') }}"
+      no_log: true
+
+    - name: Verify FortiManager login
+      ansible.builtin.assert:
+        that:
+          - fmg_session | length > 0
+          - fmg_login.json.result is defined
+          - fmg_login.json.result | length > 0
+          - fmg_login.json.result[0].status.code | int == 0
+        fail_msg: >-
+          FortiManager login failed. Check fortimanager_user,
+          the Vault password, API administrator permissions, and URL.
+      no_log: true
+
+    # =========================================================
+    # 3. VERIFY TARGET ADOM
+    # =========================================================
+    - name: Retrieve ADOM list
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 2
+          method: get
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/dvmdb/adom"
+        status_code: 200
+      register: fmg_adom_list
+      changed_when: false
+      no_log: true
+
+    - name: Validate ADOM query
+      ansible.builtin.assert:
+        that:
+          - fmg_adom_list.json.result is defined
+          - fmg_adom_list.json.result | length > 0
+          - fmg_adom_list.json.result[0].status.code | int == 0
+        fail_msg: "FortiManager could not return the ADOM list."
+      no_log: true
+
+    - name: Confirm destination ADOM exists
+      ansible.builtin.assert:
+        that:
+          - >-
+            (
+              fmg_adom_list.json.result[0].data | default([])
+              | selectattr('name', 'equalto', target_adom)
+              | list | length
+            ) == 1
+        fail_msg: >-
+          ADOM '{{ target_adom }}' does not exist or is not visible
+          to the FortiManager API administrator.
+
+    # =========================================================
+    # 4. CHECK IF DEVICE IS ALREADY IN THE TARGET ADOM
+    # =========================================================
+    - name: Get devices in destination ADOM
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 3
+          method: get
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/dvmdb/adom/{{ target_adom }}/device"
+        status_code: 200
+      register: fmg_target_adom_devices
+      changed_when: false
+      no_log: true
+
+    - name: Validate destination ADOM device query
+      ansible.builtin.assert:
+        that:
+          - fmg_target_adom_devices.json.result is defined
+          - fmg_target_adom_devices.json.result | length > 0
+          - fmg_target_adom_devices.json.result[0].status.code | int == 0
+        fail_msg: "Unable to query managed devices in ADOM '{{ target_adom }}'."
+      no_log: true
+
+    - name: Find device in destination ADOM by serial
+      ansible.builtin.set_fact:
+        target_adom_device_matches: >-
+          {{
+            fmg_target_adom_devices.json.result[0].data | default([])
+            | selectattr('sn', 'defined')
+            | selectattr(
+                'sn',
+                'search',
+                '(?i)^' ~ (target_serial | regex_escape) ~ '$'
+              )
+            | list
+          }}
+
+    - name: Set authorization-required flag
+      ansible.builtin.set_fact:
+        authorization_required: "{{ target_adom_device_matches | length == 0 }}"
+
+    # =========================================================
+    # 5. IF NOT IN TARGET ADOM, CHECK GLOBAL MANAGED DEVICES
+    # =========================================================
+    - name: Get global managed-device list
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 4
+          method: get
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/dvmdb/device"
+              option:
+                - "extra info"
+        status_code: 200
+      register: fmg_global_devices
+      changed_when: false
+      when: authorization_required | bool
+      no_log: true
+
+    - name: Find device in global managed-device list
+      ansible.builtin.set_fact:
+        global_device_matches: >-
+          {{
+            fmg_global_devices.json.result[0].data | default([])
+            | selectattr('sn', 'defined')
+            | selectattr(
+                'sn',
+                'search',
+                '(?i)^' ~ (target_serial | regex_escape) ~ '$'
+              )
+            | list
+          }}
+      when: authorization_required | bool
+
+    - name: Initialize global matches when already in target ADOM
+      ansible.builtin.set_fact:
+        global_device_matches: []
+      when: not (authorization_required | bool)
+
+    - name: Stop if device is already managed in a different ADOM
+      ansible.builtin.assert:
+        that:
+          - global_device_matches | length == 0
+        fail_msg: >-
+          Device {{ target_hostname }} ({{ target_serial }}) is already
+          managed by FortiManager but is not in ADOM '{{ target_adom }}'.
+          Automatic migration is intentionally disabled. Check the
+          'extra info.adom' value in FortiManager before proceeding.
+      when: authorization_required | bool
+
+    # =========================================================
+    # 6. FIND DEVICE UNDER UNAUTHORIZED DEVICES
+    # =========================================================
+    - name: Retrieve Unauthorized Devices from FortiManager
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 5
+          method: get
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/dvmdb/device"
+              filter:
+                - ["mgmt_mode", "==", "unreg"]
+        status_code: 200
+      register: fmg_unauthorized_devices
+      changed_when: false
+      when: authorization_required | bool
+      no_log: true
+
+    - name: Validate Unauthorized Devices query
+      ansible.builtin.assert:
+        that:
+          - fmg_unauthorized_devices.json.result is defined
+          - fmg_unauthorized_devices.json.result | length > 0
+          - fmg_unauthorized_devices.json.result[0].status.code | int == 0
+        fail_msg: "FortiManager could not return Unauthorized Devices."
+      when: authorization_required | bool
+      no_log: true
+
+    - name: Match unauthorized device by serial number
+      ansible.builtin.set_fact:
+        unauthorized_device_matches: >-
+          {{
+            fmg_unauthorized_devices.json.result[0].data | default([])
+            | selectattr('sn', 'defined')
+            | selectattr(
+                'sn',
+                'search',
+                '(?i)^' ~ (target_serial | regex_escape) ~ '$'
+              )
+            | list
+          }}
+      when: authorization_required | bool
+
+    - name: Require exactly one unauthorized-device match
+      ansible.builtin.assert:
+        that:
+          - unauthorized_device_matches | length == 1
+        fail_msg: >-
+          Expected exactly one Unauthorized Device with serial
+          {{ target_serial }}, found {{ unauthorized_device_matches | length }}.
+          Check FortiManager's Unauthorized Devices list and the serial
+          in vars/firewalls.vars.
+      when: authorization_required | bool
+
+    - name: Save unauthorized device name reported by FortiManager
+      ansible.builtin.set_fact:
+        fmg_unauthorized_device_name: "{{ unauthorized_device_matches[0].name }}"
+      when: authorization_required | bool
+
+    - name: Validate discovered device name and serial
+      ansible.builtin.assert:
+        that:
+          - unauthorized_device_matches[0].sn | upper == target_serial | upper
+          - fmg_unauthorized_device_name == target_hostname
+        fail_msg: >-
+          FortiManager unauthorized-device identity does not match
+          vars/firewalls.vars. Expected name {{ target_hostname }} and
+          serial {{ target_serial }}; found name
+          {{ fmg_unauthorized_device_name }}.
+      when: authorization_required | bool
+
+    # =========================================================
+    # 7. PROMOTE/AUTHORIZE DEVICE INTO DESTINATION ADOM
+    # =========================================================
+    - name: Submit device authorization request
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 6
+          method: exec
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/dvm/cmd/add/device"
+              data:
+                adom: "{{ target_adom }}"
+                device:
+                  name: "{{ fmg_unauthorized_device_name }}"
+                  device action: "promote_unreg"
+                flags:
+                  - create_task
+                  - nonblocking
+        status_code: 200
+      register: fmg_authorization_response
+      when: authorization_required | bool
+      no_log: true
+
+    - name: Validate authorization request response
+      ansible.builtin.assert:
+        that:
+          - fmg_authorization_response.json.result is defined
+          - fmg_authorization_response.json.result | length > 0
+          - fmg_authorization_response.json.result[0].status.code | int == 0
+        fail_msg: >-
+          FortiManager rejected the authorization request. Check the
+          FortiManager API response, ADOM permissions, and device state.
+      when: authorization_required | bool
+      no_log: true
+
+    - name: Extract FortiManager task ID
+      ansible.builtin.set_fact:
+        fmg_authorization_task_id: >-
+          {{
+            fmg_authorization_response.json.result[0].data.task
+            | default(
+                fmg_authorization_response.json.result[0].data.taskid
+                | default(0)
+              )
+          }}
+      when: authorization_required | bool
+
+    - name: Require a task ID
+      ansible.builtin.assert:
+        that:
+          - fmg_authorization_task_id | int > 0
+        fail_msg: >-
+          FortiManager accepted the request but did not return a task ID.
+          Do not assume authorization has completed.
+      when: authorization_required | bool
+
+    - name: Poll FortiManager authorization task
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 7
+          method: get
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/task/task/{{ fmg_authorization_task_id }}"
+        status_code: 200
+      register: fmg_authorization_task
+      until: >-
+        fmg_authorization_task.json.result is defined and
+        fmg_authorization_task.json.result | length > 0 and
+        fmg_authorization_task.json.result[0].data.state | default('') in
+        ['done', 'success', 'failed', 'error']
+      retries: "{{ fmg_poll_retries }}"
+      delay: "{{ fmg_poll_delay }}"
+      when: authorization_required | bool
+      changed_when: false
+      no_log: true
+
+    - name: Verify authorization task succeeded
+      ansible.builtin.assert:
+        that:
+          - fmg_authorization_task.json.result[0].data.state | default('') in ['done', 'success']
+          - >-
+            (
+              fmg_authorization_task.json.result[0].data.line | default([])
+              | selectattr('err', 'defined')
+              | rejectattr('err', 'equalto', 0)
+              | list | length
+            ) == 0
+        fail_msg: >-
+          FortiManager authorization task did not complete successfully.
+          Review the task details in FortiManager.
+      when: authorization_required | bool
+      no_log: true
+
+    # =========================================================
+    # 8. VERIFY DEVICE IS IN THE CORRECT ADOM
+    # =========================================================
+    - name: Re-query devices in destination ADOM
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 8
+          method: get
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/dvmdb/adom/{{ target_adom }}/device"
+        status_code: 200
+      register: fmg_final_adom_devices
+      retries: 12
+      delay: 5
+      until: >-
+        fmg_final_adom_devices.json.result is defined and
+        fmg_final_adom_devices.json.result | length > 0 and
+        fmg_final_adom_devices.json.result[0].status.code | int == 0 and
+        (
+          fmg_final_adom_devices.json.result[0].data | default([])
+          | selectattr('sn', 'defined')
+          | selectattr(
+              'sn',
+              'search',
+              '(?i)^' ~ (target_serial | regex_escape) ~ '$'
+            )
+          | list | length
+        ) == 1
+      changed_when: false
+      no_log: true
+
+    - name: Store verified authorized device record
+      ansible.builtin.set_fact:
+        authorized_device: >-
+          {{
+            fmg_final_adom_devices.json.result[0].data
+            | selectattr('sn', 'defined')
+            | selectattr(
+                'sn',
+                'search',
+                '(?i)^' ~ (target_serial | regex_escape) ~ '$'
+              )
+            | list | first
+          }}
+
+    - name: Verify final device identity
+      ansible.builtin.assert:
+        that:
+          - authorized_device.sn | upper == target_serial | upper
+          - authorized_device.name == target_hostname
+        fail_msg: >-
+          Device is present in ADOM '{{ target_adom }}', but the final
+          hostname or serial does not match vars/firewalls.vars.
+
+    # =========================================================
+    # 9. DISCOVER ACTUAL VDOM INVENTORY (READ-ONLY)
+    # =========================================================
+    - name: Retrieve VDOM inventory from FortiManager
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        return_content: true
+        headers:
+          Content-Type: application/json
+        body:
+          id: 9
+          method: get
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/dvmdb/adom/{{ target_adom }}/device/{{ authorized_device.name }}/vdom"
+        status_code: 200
+      register: fmg_vdom_inventory
+      changed_when: false
+      no_log: true
+
+    - name: Validate VDOM discovery response
+      ansible.builtin.assert:
+        that:
+          - fmg_vdom_inventory.json.result is defined
+          - fmg_vdom_inventory.json.result | length > 0
+          - fmg_vdom_inventory.json.result[0].status.code | int == 0
+          - fmg_vdom_inventory.json.result[0].data | default([]) | length > 0
+        fail_msg: >-
+          Device authorization is verified, but VDOM discovery failed.
+          Check the FortiManager device database and API permissions.
+      no_log: true
+
+    - name: Extract discovered VDOM names
+      ansible.builtin.set_fact:
+        discovered_vdom_names: >-
+          {{
+            fmg_vdom_inventory.json.result[0].data
+            | map(attribute='name')
+            | list
+          }}
+
+    - name: Display final authorization result
+      ansible.builtin.debug:
+        msg:
+          - "FORTIGATE AUTHORIZATION VERIFIED"
+          - "Inventory alias: {{ inventory_hostname }}"
+          - "Device: {{ authorized_device.name }}"
+          - "Serial: {{ authorized_device.sn }}"
+          - "Management IP: {{ target_management_ip }}"
+          - "ADOM: {{ target_adom }}"
+          - "Discovered VDOM(s): {{ discovered_vdom_names | join(', ') }}"
+          - >-
+            {{
+              'Already authorized; no authorization change was needed.'
+              if not (authorization_required | bool)
+              else 'New authorization completed successfully.'
+            }}
+
+    # =========================================================
+    # 10. LOG OUT
+    # =========================================================
+    - name: Log out from FortiManager
+      ansible.builtin.uri:
+        url: "{{ fmg_api_url }}"
+        method: POST
+        validate_certs: "{{ fmg_validate_certs }}"
+        body_format: json
+        headers:
+          Content-Type: application/json
+        body:
+          id: 10
+          method: exec
+          session: "{{ fmg_session }}"
+          params:
+            - url: "/sys/logout"
+        status_code: 200
+      changed_when: false
+      failed_when: false
+      when: fmg_session is defined and fmg_session | length > 0
+      no_log: true
