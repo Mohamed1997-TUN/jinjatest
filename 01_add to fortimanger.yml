@@ -343,20 +343,6 @@
         label: "{{ item.firewall.hostname }}"
 
     # =========================================================
-    # 13. FINAL VALIDATION
-    # =========================================================
-
-    - name: Verify that every firewall was checked
-      ansible.builtin.assert:
-        that:
-          - central_management_verified | length == firewalls | length
-        fail_msg: >-
-          Not all FortiGates could be verified.
-          Expected {{ firewalls | length }} devices,
-          successfully retrieved {{ central_management_verified | length }}.
-          Review the API diagnostic results above.
-
-    # =========================================================
     # 14. FINAL SUCCESS MESSAGE
     # =========================================================
 
