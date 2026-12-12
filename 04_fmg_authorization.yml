@@ -8,7 +8,6 @@
   vars_files:
     # Keep fortimanager_password in this file; encrypt this file with Ansible Vault.
     - vars/fortimanager.vars
-    - vars/firewalls.vars
 
   vars:
     fmg_api_url: "https://{{ fortimanager_host }}/jsonrpc"
@@ -20,20 +19,43 @@
     # =========================================================
     # 1. INPUT VALIDATION AND FIREWALL LOOKUP
     # =========================================================
-    - name: Validate FortiManager and source-of-truth variables
+    - name: Validate FortiManager connection variables
       ansible.builtin.assert:
         that:
           - fortimanager_host is defined
           - fortimanager_host | string | length > 0
           - fortimanager_user is defined
           - fortimanager_password is defined
-          - firewalls is defined
-          - firewalls is sequence
-          - firewalls is not string
         fail_msg: >-
-          Missing FortiManager connection variables or invalid firewalls
-          source-of-truth. Check vars/fortimanager.vars,
-          vars/firewalls.vars, and vars/secrets.yml.
+          Missing FortiManager connection variables. Check
+          vars/fortimanager.vars and ensure its Vault credential is
+          available to this AWX job template.
+
+    # Read firewalls.vars as YAML data instead of importing it as Ansible
+    # variables. This matches the structure used by the other FortiManager
+    # playbooks and avoids relying on a top-level variable being injected.
+    - name: Read firewall database from vars/firewalls.vars
+      ansible.builtin.set_fact:
+        firewall_data: >-
+          {{
+            lookup(
+              'ansible.builtin.file',
+              playbook_dir + '/vars/firewalls.vars'
+            )
+            | from_yaml
+          }}
+
+    - name: Validate firewall database structure
+      ansible.builtin.assert:
+        that:
+          - firewall_data is mapping
+          - firewall_data.firewalls is defined
+          - firewall_data.firewalls is sequence
+          - firewall_data.firewalls is not string
+        fail_msg: >-
+          vars/firewalls.vars must contain a top-level 'firewalls' list.
+          Check the YAML structure and ensure the file is present in the
+          AWX project checkout.
 
     - name: Read serial number from inventory host
       ansible.builtin.set_fact:
@@ -58,7 +80,7 @@
       ansible.builtin.set_fact:
         target_firewall_records: >-
           {{
-            firewalls
+            firewall_data.firewalls
             | selectattr('serial', 'defined')
             | selectattr(
                 'serial',
