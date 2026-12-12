@@ -6,7 +6,7 @@
   serial: 1
 
   vars_files:
-    - vars/secrets.yml
+    # Keep fortimanager_password in this file; encrypt this file with Ansible Vault.
     - vars/fortimanager.vars
     - vars/firewalls.vars
 
@@ -79,7 +79,6 @@
 
     - name: Set firewall parameters
       ansible.builtin.set_fact:
-        target_firewall: "{{ target_firewall_records[0] }}"
         target_serial: "{{ target_firewall_records[0].serial | string | trim }}"
         target_hostname: "{{ target_firewall_records[0].hostname | string | trim }}"
         target_management_ip: "{{ target_firewall_records[0].management_ip | string | trim }}"
@@ -443,7 +442,10 @@
           Do not assume authorization has completed.
       when: authorization_required | bool
 
-    - name: Poll FortiManager authorization task
+    # Do not rely on /task/task/<id> state parsing here. FortiManager task
+    # response formats can vary; the desired outcome is verified directly
+    # by checking the destination ADOM for this exact device serial.
+    - name: Wait until the device appears in the destination ADOM
       ansible.builtin.uri:
         url: "{{ fmg_api_url }}"
         method: POST
@@ -457,35 +459,27 @@
           method: get
           session: "{{ fmg_session }}"
           params:
-            - url: "/task/task/{{ fmg_authorization_task_id }}"
+            - url: "/dvmdb/adom/{{ target_adom }}/device"
         status_code: 200
-      register: fmg_authorization_task
+      register: fmg_authorization_verification
       until: >-
-        fmg_authorization_task.json.result is defined and
-        fmg_authorization_task.json.result | length > 0 and
-        fmg_authorization_task.json.result[0].data.state | default('') in
-        ['done', 'success', 'failed', 'error']
-      retries: "{{ fmg_poll_retries }}"
-      delay: "{{ fmg_poll_delay }}"
+        fmg_authorization_verification.json.result is defined and
+        fmg_authorization_verification.json.result | length > 0 and
+        fmg_authorization_verification.json.result[0].status.code | int == 0 and
+        (
+          fmg_authorization_verification.json.result[0].data | default([])
+          | selectattr('sn', 'defined')
+          | selectattr(
+              'sn',
+              'search',
+              '(?i)^' ~ (target_serial | regex_escape) ~ '$'
+            )
+          | list | length
+        ) == 1
+      retries: 24
+      delay: 5
       when: authorization_required | bool
       changed_when: false
-      no_log: true
-
-    - name: Verify authorization task succeeded
-      ansible.builtin.assert:
-        that:
-          - fmg_authorization_task.json.result[0].data.state | default('') in ['done', 'success']
-          - >-
-            (
-              fmg_authorization_task.json.result[0].data.line | default([])
-              | selectattr('err', 'defined')
-              | rejectattr('err', 'equalto', 0)
-              | list | length
-            ) == 0
-        fail_msg: >-
-          FortiManager authorization task did not complete successfully.
-          Review the task details in FortiManager.
-      when: authorization_required | bool
       no_log: true
 
     # =========================================================
