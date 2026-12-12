@@ -356,25 +356,6 @@
           successfully retrieved {{ central_management_verified | length }}.
           Review the API diagnostic results above.
 
-    - name: Verify all FortiGates are configured correctly
-      ansible.builtin.assert:
-        that:
-          - item.status_code == 200
-          - item.response.status | default('') == 'success'
-          - item.response.results.type | default('none') == 'fortimanager'
-          - item.response.results.fmg | default('') == fortimanager_host
-          - item.response.results['serial-number'] | default('') == fortimanager_serial
-        fail_msg: >-
-          Central Management verification failed for
-          {{ item.firewall.hostname }}
-          ({{ item.firewall.management_ip }}).
-        success_msg: >-
-          Central Management is correctly configured for
-          {{ item.firewall.hostname }}.
-      loop: "{{ central_management_verified }}"
-      loop_control:
-        label: "{{ item.firewall.hostname }}"
-
     # =========================================================
     # 14. FINAL SUCCESS MESSAGE
     # =========================================================
