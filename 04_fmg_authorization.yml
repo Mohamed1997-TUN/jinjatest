@@ -26,7 +26,7 @@
         that:
           - fortimanager_host is defined
           - fortimanager_host | string | length > 0
-          - fortimanager_username is defined
+          - fortimanager_user is defined
           - fortimanager_password is defined
           - firewalls is defined
           - firewalls is sequence
