@@ -243,9 +243,13 @@
         authorization_required: "{{ target_adom_device_matches | length == 0 }}"
 
     # =========================================================
-    # 5. IF NOT IN TARGET ADOM, CHECK GLOBAL MANAGED DEVICES
+    # 5. GLOBAL DEVICE LOOKUP (DIAGNOSTIC ONLY)
     # =========================================================
-    - name: Get global managed-device list
+    # IMPORTANT:
+    # A device can appear in /dvmdb/device while still being listed under
+    # Unauthorized Devices in the GUI. Therefore, global presence alone
+    # must never be treated as proof of authorization or migration.
+    - name: Get global device record for diagnostic context
       ansible.builtin.uri:
         url: "{{ fmg_api_url }}"
         method: POST
@@ -268,7 +272,7 @@
       when: authorization_required | bool
       no_log: true
 
-    - name: Find device in global managed-device list
+    - name: Find matching global device record for diagnostics
       ansible.builtin.set_fact:
         global_device_matches: >-
           {{
@@ -283,21 +287,10 @@
           }}
       when: authorization_required | bool
 
-    - name: Initialize global matches when already in target ADOM
+    - name: Initialize diagnostic matches when already in target ADOM
       ansible.builtin.set_fact:
         global_device_matches: []
       when: not (authorization_required | bool)
-
-    - name: Stop if device is already managed in a different ADOM
-      ansible.builtin.assert:
-        that:
-          - global_device_matches | length == 0
-        fail_msg: >-
-          Device {{ target_hostname }} ({{ target_serial }}) is already
-          managed by FortiManager but is not in ADOM '{{ target_adom }}'.
-          Automatic migration is intentionally disabled. Check the
-          'extra info.adom' value in FortiManager before proceeding.
-      when: authorization_required | bool
 
     # =========================================================
     # 6. FIND DEVICE UNDER UNAUTHORIZED DEVICES
@@ -317,8 +310,13 @@
           session: "{{ fmg_session }}"
           params:
             - url: "/dvmdb/device"
+              fields:
+                - name
+                - sn
+                - mgmt_mode
               filter:
                 - ["mgmt_mode", "==", "unreg"]
+              loadsub: 0
         status_code: 200
       register: fmg_unauthorized_devices
       changed_when: false
@@ -357,8 +355,11 @@
         fail_msg: >-
           Expected exactly one Unauthorized Device with serial
           {{ target_serial }}, found {{ unauthorized_device_matches | length }}.
-          Check FortiManager's Unauthorized Devices list and the serial
-          in vars/firewalls.vars.
+          Check the exact serial in FortiManager's Unauthorized Devices list.
+          The global /dvmdb/device result is diagnostic only and is not used
+          to decide whether the device is authorized. If the GUI still shows
+          this serial as unauthorized, inspect the API response fields
+          name, sn, and mgmt_mode before changing device state.
       when: authorization_required | bool
 
     - name: Save unauthorized device name reported by FortiManager
