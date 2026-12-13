@@ -2,43 +2,21 @@
 # ============================================================
 # STEP 07 - VERIFY FORTIMANAGER POLICY PACKAGE INSTALLATION
 # ============================================================
+# READ-ONLY verification. This playbook does not install,
+# modify, authorize, or change any FortiManager configuration.
 #
-# Source of truth:
-#   NetBox serial (or serial_number) -> vars/firewalls.vars
+# Required inventory variable:
+#   serial / serial_number / ansible_net_serialnum
 #
-# Responsibilities:
-#   1. Identify the firewall from the NetBox serial host variable.
-#   2. Verify that the FortiGate exists in the target ADOM.
-#   3. Verify the FortiGate serial number.
-#   4. Verify the FortiGate hostname.
-#   5. Verify the FortiGate management IP.
-#   6. Discover and verify the actual FortiGate VDOM from FortiManager.
-#   7. Verify FortiManager connection/configuration state.
-#   8. Verify that the expected policy package exists.
-#   9. Verify that the FortiGate is an installation target of
-#      the expected policy package using the exact device + VDOM.
+# Required extra variable (pass the task ID returned by Step 06):
+#   fmg_install_task_id: 262
 #
-# IMPORTANT ARCHITECTURE
-# ----------------------
-#   target_adom  = FortiManager ADOM
-#   actual VDOM  = FortiGate VDOM discovered from FortiManager
-#
-# For this environment:
-#   ADOM = dhia
-#   VDOM = root
-#
-# The ADOM name must NEVER be treated as the FortiGate VDOM.
-#
-# target_vdom is intentionally NOT read from firewalls.vars.
-#
-# Installation itself is performed by the previous installation step.
-# This step is READ-ONLY and only verifies the resulting state.
-#
+# The task ID is deliberately supplied explicitly so this playbook
+# verifies the exact installation operation and cannot accidentally
+# report success based on an older installation.
 # ============================================================
 
 - name: Step 07 - Verify FortiManager Policy Package Installation
-  # Only the currently active FortiGate is included in this verification.
-  # Expand this target when additional firewalls are onboarded.
   hosts: dhia-staline
   connection: local
   gather_facts: false
@@ -48,49 +26,398 @@
 
   vars:
     fmg_validate_certs: false
-
     device_lookup_retries: 12
     device_lookup_delay: 5
-
     package_lookup_retries: 6
     package_lookup_delay: 3
-
     vdom_lookup_retries: 6
     vdom_lookup_delay: 3
 
   tasks:
+    - name: Load firewall database
+      ansible.builtin.set_fact:
+        firewall_data: >-
+          {{ lookup('ansible.builtin.file', playbook_dir + '/vars/firewalls.vars') | from_yaml }}
 
-    - block:
+    - name: Read NetBox serial host variable
+      ansible.builtin.set_fact:
+        netbox_serial: >-
+          {{
+            hostvars[inventory_hostname]['serial']
+            | default(hostvars[inventory_hostname]['serial_number']
+            | default(hostvars[inventory_hostname]['ansible_net_serialnum'] | default('')))
+            | string | trim
+          }}
 
-        # ========================================================
-        # 1. LOAD FIREWALL DATABASE
-        # ========================================================
+    - name: Validate NetBox serial and installation task ID
+      ansible.builtin.assert:
+        that:
+          - netbox_serial | length > 0
+          - fmg_install_task_id is defined
+          - fmg_install_task_id | string | trim | length > 0
+          - fmg_install_task_id | string is match('^[0-9]+$')
+        fail_msg: >-
+          A NetBox serial and the exact FortiManager installation task ID
+          returned by Step 06 are required. Pass fmg_install_task_id as
+          an AWX extra variable.
 
-        - name: Load firewall database
+    - name: Normalize NetBox serial
+      ansible.builtin.set_fact:
+        normalized_device_serial: "{{ netbox_serial | regex_replace('[^A-Za-z0-9]', '') | upper }}"
+
+    - name: Initialize matching firewall records
+      ansible.builtin.set_fact:
+        selected_firewalls: []
+
+    - name: Match firewall database record by normalized serial
+      ansible.builtin.set_fact:
+        selected_firewalls: "{{ selected_firewalls + [item] }}"
+      loop: "{{ firewall_data.firewalls | default([]) }}"
+      when:
+        - item.serial is defined
+        - (item.serial | string | regex_replace('[^A-Za-z0-9]', '') | upper) == normalized_device_serial
+      no_log: true
+
+    - name: Require exactly one firewall database match
+      ansible.builtin.assert:
+        that:
+          - selected_firewalls | length == 1
+        fail_msg: >-
+          NetBox serial '{{ netbox_serial }}' matched {{ selected_firewalls | length }}
+          records in vars/firewalls.vars. Exactly one match is required.
+
+    - name: Save selected firewall parameters
+      ansible.builtin.set_fact:
+        selected_firewall: "{{ selected_firewalls[0] }}"
+        expected_hostname: "{{ selected_firewalls[0].hostname }}"
+        expected_management_ip: "{{ selected_firewalls[0].management_ip }}"
+        target_adom: "{{ selected_firewalls[0].target_adom }}"
+        policy_package: "{{ selected_firewalls[0].policy_package }}"
+
+    - name: Validate required firewall database fields
+      ansible.builtin.assert:
+        that:
+          - selected_firewall.hostname is defined
+          - selected_firewall.management_ip is defined
+          - selected_firewall.target_adom is defined
+          - selected_firewall.policy_package is defined
+          - selected_firewall.target_vdom is not defined
+        fail_msg: >-
+          The matching firewall record must contain hostname, management_ip,
+          target_adom and policy_package. Do not store target_vdom; it is
+          discovered from FortiManager.
+
+    - name: Login to FortiManager
+      block:
+        - name: Authenticate to FortiManager JSON-RPC API
+          ansible.builtin.uri:
+            url: "https://{{ fortimanager_host }}/jsonrpc"
+            method: POST
+            validate_certs: "{{ fmg_validate_certs }}"
+            body_format: json
+            headers:
+              Content-Type: application/json
+            body:
+              id: 1
+              method: exec
+              params:
+                - url: /sys/login/user
+                  data:
+                    user: "{{ fortimanager_user }}"
+                    passwd: "{{ fortimanager_password }}"
+            return_content: true
+          register: fmg_login
+          no_log: true
+
+        - name: Validate FortiManager login
+          ansible.builtin.assert:
+            that:
+              - fmg_login.status | int == 200
+              - fmg_login.json.session is defined
+              - fmg_login.json.session | string | length > 0
+              - fmg_login.json.result[0].status.code | int == 0
+            fail_msg: FortiManager authentication failed.
+
+        - name: Save FortiManager session
           ansible.builtin.set_fact:
-            firewall_data: >-
+            fmg_session: "{{ fmg_login.json.session }}"
+          no_log: true
+
+        - name: Get devices from target ADOM
+          ansible.builtin.uri:
+            url: "https://{{ fortimanager_host }}/jsonrpc"
+            method: POST
+            validate_certs: "{{ fmg_validate_certs }}"
+            body_format: json
+            headers:
+              Content-Type: application/json
+            body:
+              id: 2
+              method: get
+              session: "{{ fmg_session }}"
+              params:
+                - url: "/dvmdb/adom/{{ target_adom }}/device"
+                  option:
+                    - no loadsub
+            return_content: true
+          register: adom_devices
+          retries: "{{ device_lookup_retries }}"
+          delay: "{{ device_lookup_delay }}"
+          until:
+            - adom_devices.json.result is defined
+            - adom_devices.json.result | length > 0
+            - adom_devices.json.result[0].status.code | int == 0
+          no_log: true
+
+        - name: Match FortiGate in target ADOM by serial
+          ansible.builtin.set_fact:
+            target_device_matches: >-
               {{
-                lookup(
-                  'ansible.builtin.file',
-                  playbook_dir + '/vars/firewalls.vars'
-                )
-                | from_yaml
+                (target_device_matches | default([]))
+                + ([item] if (item.sn | default('') | string
+                | regex_replace('[^A-Za-z0-9]', '') | upper) == normalized_device_serial else [])
+              }}
+          loop: "{{ adom_devices.json.result[0].data | default([]) }}"
+          no_log: true
+
+        - name: Require exactly one FortiGate in target ADOM
+          ansible.builtin.assert:
+            that:
+              - target_device_matches | default([]) | length == 1
+            fail_msg: >-
+              FortiGate serial '{{ netbox_serial }}' was not found exactly once
+              in ADOM '{{ target_adom }}'.
+
+        - name: Save and validate FortiGate identity
+          ansible.builtin.set_fact:
+            target_device: "{{ target_device_matches[0] }}"
+            fmg_device_name: "{{ target_device_matches[0].name }}"
+          no_log: true
+
+        - name: Assert hostname, serial and management IP
+          ansible.builtin.assert:
+            that:
+              - target_device.name | string == expected_hostname
+              - (target_device.sn | string | regex_replace('[^A-Za-z0-9]', '') | upper) == normalized_device_serial
+              - target_device.ip | string == expected_management_ip
+            fail_msg: >-
+              FortiManager device identity does not match NetBox/firewalls.vars.
+              Expected hostname={{ expected_hostname }}, IP={{ expected_management_ip }}.
+
+        - name: Verify FortiGate connection status
+          ansible.builtin.assert:
+            that:
+              - target_device.conn_status is defined
+              - target_device.conn_status | int == 1
+            fail_msg: >-
+              FortiGate '{{ fmg_device_name }}' is not reported connected by
+              FortiManager (conn_status={{ target_device.conn_status | default('missing') }}).
+
+        - name: Get actual FortiGate VDOM inventory
+          ansible.builtin.uri:
+            url: "https://{{ fortimanager_host }}/jsonrpc"
+            method: POST
+            validate_certs: "{{ fmg_validate_certs }}"
+            body_format: json
+            headers:
+              Content-Type: application/json
+            body:
+              id: 3
+              method: get
+              session: "{{ fmg_session }}"
+              params:
+                - url: "/dvmdb/adom/{{ target_adom }}/device/{{ fmg_device_name }}/vdom"
+            return_content: true
+          register: vdom_response
+          retries: "{{ vdom_lookup_retries }}"
+          delay: "{{ vdom_lookup_delay }}"
+          until:
+            - vdom_response.json.result is defined
+            - vdom_response.json.result | length > 0
+            - vdom_response.json.result[0].status.code | int == 0
+            - vdom_response.json.result[0].data | default([]) | length > 0
+          no_log: true
+
+        - name: Build actual VDOM list
+          ansible.builtin.set_fact:
+            actual_vdom_names: "{{ vdom_response.json.result[0].data | selectattr('name', 'defined') | map(attribute='name') | list }}"
+
+        - name: Require exactly one VDOM for this single-VDOM workflow
+          ansible.builtin.assert:
+            that:
+              - actual_vdom_names | length == 1
+              - actual_vdom_names[0] != target_adom
+            fail_msg: >-
+              Expected exactly one actual FortiGate VDOM distinct from ADOM
+              '{{ target_adom }}'. Found: {{ actual_vdom_names }}.
+
+        - name: Save actual installation VDOM
+          ansible.builtin.set_fact:
+            installation_vdom: "{{ actual_vdom_names[0] }}"
+
+        - name: Get expected policy package
+          ansible.builtin.uri:
+            url: "https://{{ fortimanager_host }}/jsonrpc"
+            method: POST
+            validate_certs: "{{ fmg_validate_certs }}"
+            body_format: json
+            headers:
+              Content-Type: application/json
+            body:
+              id: 4
+              method: get
+              session: "{{ fmg_session }}"
+              params:
+                - url: "/pm/pkg/adom/{{ target_adom }}/{{ policy_package }}"
+            return_content: true
+          register: package_response
+          retries: "{{ package_lookup_retries }}"
+          delay: "{{ package_lookup_delay }}"
+          until:
+            - package_response.json.result is defined
+            - package_response.json.result | length > 0
+            - package_response.json.result[0].status.code | int == 0
+            - package_response.json.result[0].data.name | default('') == policy_package
+          no_log: true
+
+        - name: Read package Installation Targets
+          ansible.builtin.set_fact:
+            package_scope_members: "{{ package_response.json.result[0].data.get('scope member', []) }}"
+
+        - name: Find exact device and VDOM Installation Target
+          ansible.builtin.set_fact:
+            exact_installation_targets: >-
+              {{
+                package_scope_members
+                | selectattr('name', 'defined')
+                | selectattr('vdom', 'defined')
+                | selectattr('name', 'equalto', fmg_device_name)
+                | selectattr('vdom', 'equalto', installation_vdom)
+                | list
               }}
 
-        # ========================================================
-        # 2. SELECT FIREWALL USING NETBOX SERIAL
-        # ========================================================
+        - name: Verify exact Installation Target exists
+          ansible.builtin.assert:
+            that:
+              - exact_installation_targets | length == 1
+            fail_msg: >-
+              Package '{{ policy_package }}' does not contain exactly one
+              Installation Target for {{ fmg_device_name }}/{{ installation_vdom }}.
 
-        - name: Read NetBox serial host variable
+        # Verify the exact task ID returned by Step 06. The task response
+        # includes line[] records; the real-device installation line is
+        # identified by device[copy], its VDOM, IP and successful detail.
+        - name: Get exact FortiManager installation task
+          ansible.builtin.uri:
+            url: "https://{{ fortimanager_host }}/jsonrpc"
+            method: POST
+            validate_certs: "{{ fmg_validate_certs }}"
+            body_format: json
+            headers:
+              Content-Type: application/json
+            body:
+              id: 5
+              method: get
+              session: "{{ fmg_session }}"
+              params:
+                - url: "/task/task/{{ fmg_install_task_id | int }}"
+            return_content: true
+          register: install_task_response
+          no_log: true
+
+        - name: Validate installation task response
+          ansible.builtin.assert:
+            that:
+              - install_task_response.status | int == 200
+              - install_task_response.json.result is defined
+              - install_task_response.json.result | length > 0
+              - install_task_response.json.result[0].status.code | int == 0
+              - install_task_response.json.result[0].data is defined
+            fail_msg: >-
+              FortiManager did not return task {{ fmg_install_task_id }}.
+              Verify the task ID from Step 06 and that it is still available
+              in FortiManager Task Monitor.
+
+        - name: Save installation task summary and lines
           ansible.builtin.set_fact:
-            netbox_serial: >-
+            installation_task_data: "{{ install_task_response.json.result[0].data }}"
+            installation_task_lines: "{{ install_task_response.json.result[0].data.line | default([]) }}"
+
+        - name: Find successful real-device installation line
+          ansible.builtin.set_fact:
+            target_installation_lines: >-
               {{
-                hostvars[inventory_hostname]['serial']
-                | default(
-                    hostvars[inventory_hostname]['serial_number']
-                    | default(
-                        hostvars[inventory_hostname]['ansible_net_serialnum']
-                        | default('')
-                      )
-                  )
-                | string
+                installation_task_lines
+                | selectattr('name', 'defined')
+                | selectattr('vdom', 'defined')
+                | selectattr('name', 'equalto', fmg_device_name ~ '[copy]')
+                | selectattr('vdom', 'equalto', installation_vdom)
+                | selectattr('ip', 'defined')
+                | selectattr('ip', 'equalto', expected_management_ip)
+                | list
+              }}
+
+        - name: Verify task and real-device installation succeeded
+          ansible.builtin.assert:
+            that:
+              - installation_task_data.id | int == fmg_install_task_id | int
+              - installation_task_data.state | string | lower == 'done'
+              - installation_task_data.percent | int == 100
+              - installation_task_data.num_err | default(0) | int == 0
+              - target_installation_lines | length == 1
+              - target_installation_lines[0].state | string | lower == 'done'
+              - target_installation_lines[0].percent | int == 100
+              - target_installation_lines[0].err | default(0) | int == 0
+              - target_installation_lines[0].detail | string is search('Installation to real device done')
+            fail_msg: >-
+              INSTALLATION VERIFICATION FAILED.
+              Device={{ fmg_device_name }}/{{ installation_vdom }};
+              Task={{ fmg_install_task_id }};
+              Task state={{ installation_task_data.state | default('unknown') }};
+              Task progress={{ installation_task_data.percent | default('unknown') }};
+              Task errors={{ installation_task_data.num_err | default('unknown') }};
+              Matching device lines={{ target_installation_lines | length }}.
+              Inspect FortiManager Task Monitor for the exact task.
+            success_msg: >-
+              SUCCESS: Policy package '{{ policy_package }}' was installed
+              on '{{ fmg_device_name }}/{{ installation_vdom }}'.
+              Task={{ fmg_install_task_id }}, progress=100%, errors=0.
+
+        - name: Display final verification summary
+          ansible.builtin.debug:
+            msg:
+              - "============================================================"
+              - "STEP 07 - INSTALLATION VERIFIED SUCCESSFULLY"
+              - "============================================================"
+              - "FortiGate       : {{ fmg_device_name }}"
+              - "Serial          : {{ netbox_serial }}"
+              - "Management IP   : {{ expected_management_ip }}"
+              - "ADOM            : {{ target_adom }}"
+              - "VDOM            : {{ installation_vdom }}"
+              - "Policy Package  : {{ policy_package }}"
+              - "Installation Task: {{ fmg_install_task_id }}"
+              - "Task State      : {{ installation_task_data.state }}"
+              - "Progress        : {{ installation_task_data.percent }}%"
+              - "Task Errors     : {{ installation_task_data.num_err | default(0) }}"
+              - "Device Detail   : {{ target_installation_lines[0].detail }}"
+              - "============================================================"
+
+      always:
+        - name: Logout from FortiManager
+          ansible.builtin.uri:
+            url: "https://{{ fortimanager_host }}/jsonrpc"
+            method: POST
+            validate_certs: "{{ fmg_validate_certs }}"
+            body_format: json
+            headers:
+              Content-Type: application/json
+            body:
+              id: 99
+              method: exec
+              session: "{{ fmg_session }}"
+              params:
+                - url: /sys/logout
+            return_content: true
+          when: fmg_session is defined
+          failed_when: false
+          no_log: true
