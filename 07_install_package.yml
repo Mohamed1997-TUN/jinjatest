@@ -15,19 +15,19 @@
 #   - Validate the Policy Package in target_adom.
 #   - Validate that the exact Installation Target exists:
 #         { name: <device>, vdom: <actual-vdom> }
-#   - Start the FortiManager package installation.
-#   - Wait for the FortiManager installation task to complete.
-#   - Verify completion using the FortiManager task summary (state, percent, num_err).
-#   - Do NOT require a non-empty per-device installation-lines array: FortiManager
-#     can return an empty array for a duplicate/no-op request even when another
-#     inventory alias has already completed the same physical-device install.
+#   - Force a reinstall of the specified package on the specified device/VDOM.
+#   - Wait for the FortiManager reinstall task to complete.
+#   - Verify both the task summary AND the matching per-device result line.
+#
+# IMPORTANT: This uses /securityconsole/reinstall/package, not the normal
+# /securityconsole/install/package endpoint. It is intentionally a real
+# reinstall operation and can re-push the package even when FMG detects no diff.
 #
 # IMPORTANT INVENTORY NOTE
 # -----------------------
-# Each physical FortiGate must be processed only once per AWX job. If the same
-# serial is present under multiple inventory aliases (for example,
-# FortiGate-VM64 and dhia-staline), set the AWX job Limit to one canonical alias
-# or remove the duplicate alias from this job's inventory.
+# This play is deliberately pinned to the canonical inventory alias
+# dhia-staline to prevent duplicate execution through FortiGate-VM64.
+# If you rename the canonical alias, update the hosts value below.
 #
 # IMPORTANT ARCHITECTURE
 # ----------------------
@@ -58,7 +58,7 @@
 # ============================================================
 
 - name: Step 06 - FortiManager Policy Package Installation
-  hosts: all
+  hosts: dhia-staline
   connection: local
   gather_facts: false
 
@@ -635,16 +635,16 @@
               - "============================================================"
 
         # ======================================================
-        # 6.6 START INSTALLATION
+        # 6.6 FORCE REINSTALLATION
         # ======================================================
         #
         # FortiManager API:
-        #   /securityconsole/install/package
+        #   /securityconsole/reinstall/package
         #
         # Scope MUST use the actual FortiGate VDOM discovered above.
         # ======================================================
 
-        - name: Start FortiManager policy package installation
+        - name: Force FortiManager policy package reinstallation
           ansible.builtin.uri:
             url: "https://{{ fortimanager_host }}/jsonrpc"
             method: POST
@@ -657,15 +657,17 @@
               method: "exec"
               session: "{{ fmg_session }}"
               params:
-                - url: "/securityconsole/install/package"
+                - url: "/securityconsole/reinstall/package"
                   data:
                     adom: "{{ target_adom }}"
-                    pkg: "{{ policy_package }}"
-                    scope:
-                      - name: "{{ fmg_device_name }}"
-                        vdom: "{{ installation_vdom }}"
                     flags:
                       - "none"
+                    extflags: 0
+                    target:
+                      - pkg: "{{ policy_package }}"
+                        scope:
+                          name: "{{ fmg_device_name }}"
+                          vdom: "{{ installation_vdom }}"
             return_content: true
           register: install_request
           no_log: true
@@ -678,7 +680,7 @@
               - install_request.json.result | length > 0
               - install_request.json.result[0].status.code | int == 0
             fail_msg: >-
-              FortiManager rejected installation of '{{ policy_package }}'
+              FortiManager rejected forced reinstallation of '{{ policy_package }}'
               to '{{ fmg_device_name }}/{{ installation_vdom }}'.
 
               Code:
@@ -735,7 +737,7 @@
               - installation_task_id is defined
               - installation_task_id | string | trim | length > 0
             fail_msg: >-
-              FortiManager accepted the installation request but did not
+              FortiManager accepted the reinstall request but did not
               return an installation task ID.
 
               Device: {{ fmg_device_name }}
@@ -746,11 +748,11 @@
           ansible.builtin.debug:
             msg:
               - "============================================================"
-              - "INSTALLATION STARTED"
+              - "FORCED REINSTALLATION STARTED"
               - "============================================================"
               - "FortiGate       : {{ fmg_device_name }}"
               - "Management IP   : {{ expected_management_ip }}"
-              - "Policy Package  : {{ policy_package }}"
+              - "Policy Package  : {{ policy_package }} (FORCED REINSTALL)"
               - "ADOM            : {{ target_adom }}"
               - "VDOM            : {{ installation_vdom }}"
               - "Task ID         : {{ installation_task_id }}"
@@ -790,6 +792,38 @@
         # 6.9 VERIFY INSTALLATION RESULT
         # ======================================================
 
+        - name: Extract installation result lines for the expected device and VDOM
+          ansible.builtin.set_fact:
+            device_installation_lines: >-
+              {{
+                installation_task.json.result[0].data.line | default([])
+                | selectattr('ip', 'defined')
+                | selectattr('vdom', 'defined')
+                | selectattr('ip', 'equalto', expected_management_ip)
+                | selectattr('vdom', 'equalto', installation_vdom)
+                | list
+              }}
+
+        - name: Verify device-specific installation result
+          ansible.builtin.assert:
+            that:
+              - device_installation_lines | length >= 1
+              - >-
+                (device_installation_lines | selectattr('err', 'defined')
+                 | map(attribute='err') | map('string')
+                 | select('equalto', '0') | list | length) >= 1
+              - >-
+                (device_installation_lines | selectattr('state', 'defined')
+                 | selectattr('state', 'equalto', 'done') | list | length) >= 1
+            fail_msg: >-
+              FortiManager task completed, but no successful device-specific
+              result was found for {{ fmg_device_name }}/{{ installation_vdom }}
+              ({{ expected_management_ip }}). The playbook will not report
+              success based only on a package-level/no-op task summary.
+
+              Task ID: {{ installation_task_id }}
+              Matching lines: {{ device_installation_lines | to_nice_json }}
+
         - name: Verify final installation result
           ansible.builtin.assert:
             that:
@@ -798,6 +832,7 @@
               - installation_task.json.result[0].status.code | int == 0
               - installation_task.json.result[0].data.percent | default(0) | int >= 100
               - installation_task.json.result[0].data.num_err | default(0) | int == 0
+              - installation_task.json.result[0].data.line is defined
               - >-
                 (
                   installation_task.json.result[0].data.state | string == '4'
@@ -842,7 +877,7 @@
 
             success_msg: >-
               Policy package '{{ policy_package }}' was successfully
-              installed on '{{ fmg_device_name }}/{{ installation_vdom }}'.
+              reinstalled on '{{ fmg_device_name }}/{{ installation_vdom }}'.
 
         # ======================================================
         # 6.10 FINAL INSTALLATION SUMMARY
@@ -852,7 +887,7 @@
           ansible.builtin.debug:
             msg:
               - "============================================================"
-              - "STEP 06 - INSTALLATION COMPLETED SUCCESSFULLY"
+              - "STEP 06 - FORCED REINSTALLATION COMPLETED SUCCESSFULLY"
               - "============================================================"
               - "FortiGate       : {{ fmg_device_name }}"
               - "Serial          : {{ device_serial }}"
