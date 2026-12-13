@@ -1,6 +1,6 @@
 ---
 # ============================================================
-# STEP 06 - FortiManager Policy Package Management
+# STEP 05 - FortiManager Policy Package Management
 # ============================================================
 #
 # PURPOSE
@@ -39,7 +39,7 @@
 # - Does NOT install the policy package.
 # ============================================================
 
-- name: Step 06 - FortiManager Policy Package Management
+- name: Step 05 - FortiManager Policy Package Management
   hosts: all
   connection: local
   gather_facts: false
@@ -88,19 +88,56 @@
           }}
 
     # ============================================================
-    # 2. SELECT FIREWALL USING NETBOX ASSET TAG
+    # 2. SELECT FIREWALL USING INVENTORY SERIAL NUMBER
     # ============================================================
 
-    - name: Select firewall using NetBox asset tag
+    - name: Read serial number from AWX inventory
       ansible.builtin.set_fact:
-        selected_firewalls: >-
+        inventory_device_serial: >-
           {{
-            firewall_data.firewalls
-            | default([])
-            | selectattr('serial', 'defined')
-            | selectattr('serial', 'equalto', asset_tag | default(''))
-            | list
+            inventory_serial
+            | default(serial | default(serial_number | default('')))
+            | string
+            | trim
           }}
+
+    - name: Validate inventory serial number
+      ansible.builtin.assert:
+        that:
+          - inventory_device_serial | length > 0
+        fail_msg: >-
+          No device serial number was found in the AWX inventory.
+          Define inventory_serial (preferred), serial, or serial_number
+          for this host. Asset tag is not used as a serial-number substitute.
+
+    - name: Normalize inventory serial number
+      ansible.builtin.set_fact:
+        normalized_inventory_serial: >-
+          {{
+            inventory_device_serial
+            | regex_replace('[^A-Za-z0-9]', '')
+            | upper
+          }}
+
+    - name: Initialize selected firewall records
+      ansible.builtin.set_fact:
+        selected_firewalls: []
+
+    - name: Select firewall by normalized serial number
+      ansible.builtin.set_fact:
+        selected_firewalls: "{{ selected_firewalls + [item] }}"
+      loop: "{{ firewall_data.firewalls | default([]) }}"
+      loop_control:
+        label: "{{ item.hostname | default(item.serial | default('unknown')) }}"
+      when:
+        - item.serial is defined
+        - >-
+          (
+            item.serial
+            | string
+            | regex_replace('[^A-Za-z0-9]', '')
+            | upper
+          ) == normalized_inventory_serial
 
     - name: Display firewall not present in database
       ansible.builtin.debug:
@@ -108,7 +145,7 @@
           - "=============================================="
           - "FORTIGATE NOT IN FIREWALL DATABASE"
           - "=============================================="
-          - "NetBox Asset Tag : {{ asset_tag | default('undefined') }}"
+          - "Inventory Serial : {{ inventory_device_serial }}"
           - "Action           : SKIPPED"
           - "=============================================="
       when:
@@ -124,8 +161,8 @@
         that:
           - selected_firewalls | length == 1
         fail_msg: >-
-          Expected exactly one firewall record matching NetBox asset tag
-          '{{ asset_tag | default('undefined') }}', but found
+          Expected exactly one firewall record matching inventory serial
+          '{{ inventory_device_serial }}', but found
           {{ selected_firewalls | length }}.
 
     - name: Save selected firewall
@@ -150,7 +187,7 @@
           - selected_firewall.target_adom | string | trim | length > 0
           - selected_firewall.policy_package | string | trim | length > 0
         fail_msg: >-
-          FortiGate {{ asset_tag | default('unknown') }} exists in
+          FortiGate serial {{ inventory_device_serial }} exists in
           firewalls.vars but required policy-package parameters are missing.
 
           Required:
@@ -214,9 +251,9 @@
       ansible.builtin.debug:
         msg:
           - "======================================================"
-          - "STEP 06 - POLICY PACKAGE TARGET"
+          - "STEP 05 - POLICY PACKAGE TARGET"
           - "======================================================"
-          - "NetBox Asset Tag  : {{ asset_tag }}"
+          - "Inventory Serial  : {{ inventory_device_serial }}"
           - "Serial            : {{ device_serial }}"
           - "Normalized Serial : {{ normalized_device_serial }}"
           - "Desired Name      : {{ desired_name }}"
@@ -463,7 +500,7 @@
               Device '{{ target_device.name }}' has multiple VDOMs:
               {{ managed_device_vdoms | to_nice_json }}
 
-              This Step 06 playbook is intentionally fail-safe for
+              This Step 05 playbook is intentionally fail-safe for
               multi-VDOM devices. It will not guess which VDOM belongs
               to the Policy Package Installation Target.
           when:
@@ -957,13 +994,13 @@
         # 7.12 FINAL SUMMARY
         # ========================================================
 
-        - name: Display Step 06 result
+        - name: Display Step 05 result
           ansible.builtin.debug:
             msg:
               - "=========================================================="
-              - "STEP 06 - FORTIMANAGER POLICY PACKAGE MANAGEMENT"
+              - "STEP 05 - FORTIMANAGER POLICY PACKAGE MANAGEMENT"
               - "=========================================================="
-              - "NetBox Asset Tag      : {{ asset_tag }}"
+              - "Inventory Serial      : {{ inventory_device_serial }}"
               - "FortiGate             : {{ target_device.name }}"
               - "Serial                : {{ target_device.sn }}"
               - "Management IP         : {{ target_device.ip }}"
