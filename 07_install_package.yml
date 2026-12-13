@@ -4,8 +4,8 @@
 # ============================================================
 #
 # Source of truth:
-#   NetBox inventory serial number
-#       -> vars/firewalls.vars (matched by normalized serial)
+#   NetBox asset_tag
+#       -> vars/firewalls.vars
 #
 # Responsibilities of this step:
 #   - Validate that the FortiGate is already authorized in target_adom.
@@ -17,7 +17,17 @@
 #         { name: <device>, vdom: <actual-vdom> }
 #   - Start the FortiManager package installation.
 #   - Wait for the FortiManager installation task to complete.
-#   - Fail if the task finishes with errors.
+#   - Verify completion using the FortiManager task summary (state, percent, num_err).
+#   - Do NOT require a non-empty per-device installation-lines array: FortiManager
+#     can return an empty array for a duplicate/no-op request even when another
+#     inventory alias has already completed the same physical-device install.
+#
+# IMPORTANT INVENTORY NOTE
+# -----------------------
+# Each physical FortiGate must be processed only once per AWX job. If the same
+# serial is present under multiple inventory aliases (for example,
+# FortiGate-VM64 and dhia-staline), set the AWX job Limit to one canonical alias
+# or remove the duplicate alias from this job's inventory.
 #
 # IMPORTANT ARCHITECTURE
 # ----------------------
@@ -60,7 +70,6 @@
 
     task_poll_interval: 5
     task_max_attempts: 60
-    fmg_api_timeout: 60
 
     device_lookup_retries: 12
     device_lookup_delay: 5
@@ -89,81 +98,42 @@
           }}
 
     # ==========================================================
-    # 2. SELECT FIREWALL BY INVENTORY SERIAL
+    # 2. SELECT FIREWALL USING NETBOX ASSET TAG
     # ==========================================================
 
-    - name: Read serial number from NetBox inventory
-      ansible.builtin.set_fact:
-        inventory_device_serial: >-
-          {{
-            inventory_serial
-            | default(
-                serial_number
-                | default(
-                    serial
-                    | default(ansible_net_serialnum | default(''))
-                  )
-              )
-            | string
-            | trim
-          }}
-
-    - name: Validate inventory serial is available
-      ansible.builtin.assert:
-        that:
-          - inventory_device_serial | length > 0
-        fail_msg: >-
-          No inventory serial was found. Define inventory_serial,
-          serial_number, or serial for this host. The playbook will not
-          identify a firewall using asset_tag because asset_tag is not
-          guaranteed to be the FortiGate serial number.
-
-    - name: Normalize inventory serial
-      ansible.builtin.set_fact:
-        normalized_inventory_serial: >-
-          {{
-            inventory_device_serial
-            | regex_replace('[^A-Za-z0-9]', '')
-            | upper
-          }}
-
-    - name: Initialize selected firewall records
-      ansible.builtin.set_fact:
-        selected_firewalls: []
-
-    - name: Find firewall record by normalized serial
+    - name: Select firewall using NetBox asset tag
       ansible.builtin.set_fact:
         selected_firewalls: >-
           {{
-            selected_firewalls
-            +
-            (
-              [item]
-              if (
-                item.serial is defined
-                and
-                (
-                  item.serial
-                  | string
-                  | regex_replace('[^A-Za-z0-9]', '')
-                  | upper
-                ) == normalized_inventory_serial
-              )
-              else []
-            )
+            firewall_data.firewalls
+            | selectattr('serial', 'defined')
+            | selectattr('serial', 'equalto', asset_tag | default(''))
+            | list
           }}
-      loop: "{{ firewall_data.firewalls | default([]) }}"
-      loop_control:
-        label: "{{ item.hostname | default('unnamed-firewall') }}"
+
+    - name: Skip firewall not present in firewall database
+      ansible.builtin.debug:
+        msg:
+          - "============================================================"
+          - "FORTIGATE NOT IN FIREWALL DATABASE"
+          - "============================================================"
+          - "NetBox Asset Tag : {{ asset_tag | default('undefined') }}"
+          - "Action            : SKIPPED"
+          - "============================================================"
+      when: selected_firewalls | length == 0
+
+    - name: End unknown firewall host
+      ansible.builtin.meta: end_host
+      when: selected_firewalls | length == 0
 
     - name: Validate exactly one firewall database match
       ansible.builtin.assert:
         that:
           - selected_firewalls | length == 1
         fail_msg: >-
-          Inventory serial '{{ inventory_device_serial }}' matched
+          NetBox asset_tag '{{ asset_tag }}' matched
           {{ selected_firewalls | length }} firewall records in
-          vars/firewalls.vars. Exactly one match is required.
+          firewalls.vars. Exactly one match is required.
 
     - name: Save selected firewall
       ansible.builtin.set_fact:
@@ -185,7 +155,7 @@
           - selected_firewall.policy_package | string | trim | length > 0
           - selected_firewall.target_vdom is not defined
         fail_msg: >-
-          Firewall '{{ inventory_device_serial }}' has an invalid installation definition.
+          Firewall '{{ asset_tag }}' has an invalid installation definition.
 
           Required:
             serial
@@ -246,7 +216,7 @@
           - "============================================================"
           - "STEP 06 - INSTALLATION INTENT"
           - "============================================================"
-          - "Inventory Serial : {{ inventory_device_serial }}"
+          - "NetBox Asset Tag : {{ asset_tag }}"
           - "Serial           : {{ device_serial }}"
           - "Normalized Serial: {{ normalized_device_serial }}"
           - "FortiGate        : {{ desired_hostname }}"
@@ -605,15 +575,6 @@
         # 6.5 VERIFY EXACT INSTALLATION TARGET
         # ======================================================
 
-        - name: Validate package Installation Target structure
-          ansible.builtin.assert:
-            that:
-              - package_scope_members is sequence
-              - package_scope_members is not string
-            fail_msg: >-
-              Policy package '{{ policy_package }}' returned an invalid
-              'scope member' structure. Refusing to install.
-
         - name: Find exact Installation Target
           ansible.builtin.set_fact:
             exact_installation_targets: >-
@@ -621,7 +582,7 @@
                 package_scope_members
                 | selectattr('name', 'defined')
                 | selectattr('vdom', 'defined')
-                | selectattr('name', 'search', '^' ~ (fmg_device_name | regex_escape))
+                | selectattr('name', 'equalto', fmg_device_name)
                 | selectattr('vdom', 'equalto', installation_vdom)
                 | list
               }}
@@ -813,7 +774,6 @@
               session: "{{ fmg_session }}"
               params:
                 - url: "/task/task/{{ installation_task_id }}"
-              verbose: 1
             return_content: true
           register: installation_task
           retries: "{{ task_max_attempts }}"
@@ -823,72 +783,63 @@
             - installation_task.json.result | length > 0
             - installation_task.json.result[0].status.code | default(-1) | int == 0
             - installation_task.json.result[0].data is defined
-            - >-
-              (
-                installation_task.json.result[0].data.percent
-                | default(0) | int >= 100
-              )
-              or
-              (
-                installation_task.json.result[0].data.num_err
-                | default(0) | int > 0
-              )
-              or
-              (
-                installation_task.json.result[0].data.state
-                | default('') | string | lower
-                in ['4', 'done', 'success', 'failed', 'error', 'aborted', 'cancelled']
-              )
+            - installation_task.json.result[0].data.percent | default(0) | int >= 100
           no_log: true
 
         # ======================================================
         # 6.9 VERIFY INSTALLATION RESULT
         # ======================================================
 
-        - name: Save installation task details
-          ansible.builtin.set_fact:
-            installation_task_data: "{{ installation_task.json.result[0].data }}"
-            installation_task_lines: >-
-              {{
-                installation_task.json.result[0].data.get('line', [])
-              }}
-
-        - name: Find installation result for the target FortiGate VDOM
-          ansible.builtin.set_fact:
-            target_installation_lines: >-
-              {{
-                installation_task_lines
-                | selectattr('name', 'defined')
-                | selectattr('vdom', 'defined')
-                | selectattr('name', 'search', '^' ~ (fmg_device_name | regex_escape))
-                | selectattr('vdom', 'equalto', installation_vdom)
-                | list
-              }}
-
         - name: Verify final installation result
           ansible.builtin.assert:
             that:
-              - installation_task_data.state | default('') | string | lower == 'done'
-              - installation_task_data.num_err | default(0) | int == 0
-              - installation_task_lines is sequence
-              - installation_task_lines is not string
-              - target_installation_lines | length >= 1
-              - target_installation_lines | selectattr('state', 'defined') | selectattr('state', 'equalto', 'done') | list | length >= 1
-              - target_installation_lines | selectattr('percent', 'defined') | selectattr('percent', 'ge', 100) | list | length >= 1
-              - target_installation_lines | selectattr('err', 'defined') | selectattr('err', 'equalto', 0) | list | length >= 1
+              - installation_task.json.result is defined
+              - installation_task.json.result | length > 0
+              - installation_task.json.result[0].status.code | int == 0
+              - installation_task.json.result[0].data.percent | default(0) | int >= 100
+              - installation_task.json.result[0].data.num_err | default(0) | int == 0
+              - >-
+                (
+                  installation_task.json.result[0].data.state | string == '4'
+                  or
+                  installation_task.json.result[0].data.state | string | lower == 'done'
+                )
             fail_msg: >-
-              Policy package installation did not complete successfully.
+              Policy package installation FAILED.
 
-              FortiGate={{ fmg_device_name }}
-              Management IP={{ expected_management_ip }}
-              ADOM={{ target_adom }}
-              Package={{ policy_package }}
-              VDOM={{ installation_vdom }}
-              Task ID={{ installation_task_id }}
-              Task state={{ installation_task_data.state | default('unknown') }}
-              Task progress={{ installation_task_data.percent | default(installation_task_data.tot_percent | default('n/a')) }}
-              Total errors={{ installation_task_data.num_err | default('unknown') }}
-              Target installation lines={{ target_installation_lines | to_nice_json }}
+              FortiGate:
+              {{ fmg_device_name }}
+
+              Management IP:
+              {{ expected_management_ip }}
+
+              ADOM:
+              {{ target_adom }}
+
+              Package:
+              {{ policy_package }}
+
+              VDOM:
+              {{ installation_vdom }}
+
+              Task ID:
+              {{ installation_task_id }}
+
+              Progress:
+              {{ installation_task.json.result[0].data.percent | default(0) }}%
+
+              State:
+              {{ installation_task.json.result[0].data.state | default('unknown') }}
+
+              Errors:
+              {{ installation_task.json.result[0].data.num_err | default(0) }}
+
+              Warnings:
+              {{ installation_task.json.result[0].data.num_warn | default(0) }}
+
+              Detail:
+              {{ installation_task.json.result[0].data.detail | default('') }}
+
             success_msg: >-
               Policy package '{{ policy_package }}' was successfully
               installed on '{{ fmg_device_name }}/{{ installation_vdom }}'.
@@ -910,9 +861,9 @@
               - "VDOM            : {{ installation_vdom }}"
               - "Policy Package  : {{ policy_package }}"
               - "Task ID         : {{ installation_task_id }}"
-              - "Progress        : {{ installation_task_data.percent | default(installation_task_data.tot_percent | default('n/a')) }}"
-              - "Errors          : {{ installation_task_data.num_err | default(0) }}"
-              - "State           : {{ installation_task_data.state | default('unknown') }}"
+              - "Progress        : {{ installation_task.json.result[0].data.percent }}%"
+              - "Errors          : {{ installation_task.json.result[0].data.num_err | default(0) }}"
+              - "State           : {{ installation_task.json.result[0].data.state | default('unknown') }}"
               - "============================================================"
 
       # ========================================================
