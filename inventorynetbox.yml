@@ -1,6 +1,6 @@
 plugin: netbox.netbox.nb_inventory
 api_endpoint: http://192.168.101.132:8000
-token: w7mzRmvBI8rfOnQQLdUOjiq3JqNQiwEc5QQ9rkWV
+token: mr8tgrsXerEMshqKIijJbavkr9SOZdCD1482yQCd
 validate_certs: false
 config_context: true
 interfaces: true
