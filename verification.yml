@@ -177,7 +177,7 @@
 
         - name: Verify each firewall installation
           ansible.builtin.include_tasks:
-            file: tasks/verify_one_installation.yml
+            file: verify_one_installation.yml
           loop: "{{ fmg_installation_tasks }}"
           loop_control:
             loop_var: current_installation
