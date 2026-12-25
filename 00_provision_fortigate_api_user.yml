@@ -1,18 +1,16 @@
+
 ---
-- name: Discover and provision FortiGate API administrator
+# ============================================================
+# PLAY 1: DISCOVER FORTIGATE DEVICES FROM NETBOX
+# ============================================================
+
+- name: Discover FortiGate targets
   hosts: all
   gather_facts: false
-  strategy: linear
-  serial: 1
-
-  vars:
-    expected_manufacturer: fortinet
-    expected_device_role: firewall
-    awx_credential_type_id: 31
-    awx_organization_id: 1
 
   tasks:
-    - name: Select FortiGate targets
+
+    - name: Select FortiGate devices
       ansible.builtin.group_by:
         key: fortigate_api_provision_targets
       when:
@@ -21,17 +19,85 @@
         - ansible_host is defined
         - serial is defined
 
-- name: Provision API administrator on selected FortiGates
+# ============================================================
+# PLAY 2: PROVISION FORTIGATE API ADMINISTRATOR
+# ============================================================
+
+- name: Provision FortiGate API administrator
   hosts: fortigate_api_provision_targets
   gather_facts: false
   connection: local
+  strategy: linear
   serial: 1
+  any_errors_fatal: true
 
   vars:
     helper_path: "{{ playbook_dir }}/scripts/provision_fortigate_api_user.py"
 
+    # AWX credential configuration
+    awx_credential_type_id: 31
+    awx_organization_id: 1
+
   tasks:
-    - name: Provision FortiGate API user and save token in AWX
+
+    # --------------------------------------------------------
+    # STEP 1: VALIDATE INVENTORY AND CREDENTIALS
+    # --------------------------------------------------------
+
+    - name: Validate provisioning prerequisites
+      ansible.builtin.assert:
+        that:
+          - ansible_host is defined
+          - serial is defined
+          - ansible_user is defined
+          - ansible_password is defined
+          - lookup('env', 'AWX_API_URL') | length > 0
+          - lookup('env', 'AWX_API_USERNAME') | length > 0
+          - lookup('env', 'AWX_API_PASSWORD') | length > 0
+        fail_msg: "Provisioning prerequisites are missing."
+        success_msg: "Provisioning prerequisites validated."
+      no_log: true
+
+    # --------------------------------------------------------
+    # STEP 2: VERIFY HELPER SCRIPT EXISTS
+    # --------------------------------------------------------
+
+    - name: Check provisioning helper exists
+      ansible.builtin.stat:
+        path: "{{ helper_path }}"
+      register: helper_file
+
+    - name: Validate helper script
+      ansible.builtin.assert:
+        that:
+          - helper_file.stat.exists
+          - helper_file.stat.isreg
+        fail_msg: "FortiGate provisioning helper script is missing."
+
+    # --------------------------------------------------------
+    # STEP 3: VERIFY PYTHON PARAMIKO AVAILABILITY
+    # --------------------------------------------------------
+
+    - name: Verify Python and Paramiko availability
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "import paramiko; print('Paramiko available')"
+      register: paramiko_check
+      changed_when: false
+
+    - name: Confirm Paramiko availability
+      ansible.builtin.assert:
+        that:
+          - paramiko_check.rc == 0
+        fail_msg: "Paramiko is unavailable in the execution environment."
+
+    # --------------------------------------------------------
+    # STEP 4: PROVISION API USER AND STORE TOKEN IN AWX
+    # --------------------------------------------------------
+
+    - name: Provision FortiGate API user and store token
       ansible.builtin.command:
         argv:
           - python3
@@ -42,19 +108,45 @@
         provision_config:
           host: "{{ ansible_host }}"
           expected_serial: "{{ serial }}"
-          ssh_username: "{{ hostvars[inventory_hostname].ansible_user }}"
-          ssh_password: "{{ hostvars[inventory_hostname].ansible_password }}"
+
+          # FortiGate SSH authentication
+          ssh_username: "{{ ansible_user }}"
+          ssh_password: "{{ ansible_password }}"
+
+          # AWX REST API authentication
           awx_url: "{{ lookup('env', 'AWX_API_URL') }}"
           awx_username: "{{ lookup('env', 'AWX_API_USERNAME') }}"
           awx_password: "{{ lookup('env', 'AWX_API_PASSWORD') }}"
-          credential_type_id: 31
-          organization_id: 1
+
+          # AWX credential storage
+          credential_type_id: "{{ awx_credential_type_id }}"
+          organization_id: "{{ awx_organization_id }}"
           credential_name: "FortiGate API - {{ serial }}"
+
       register: provisioning_result
       changed_when: provisioning_result.rc == 0
       no_log: true
 
-    - name: Display sanitized provisioning result
+    # --------------------------------------------------------
+    # STEP 5: DISPLAY SANITIZED RESULT
+    # --------------------------------------------------------
+
+    - name: Display provisioning result
       ansible.builtin.debug:
         msg: "{{ provisioning_result.stdout_lines }}"
-      when: provisioning_result.rc == 0
+      when:
+        - provisioning_result is defined
+        - provisioning_result.rc is defined
+        - provisioning_result.rc == 0
+
+    # --------------------------------------------------------
+    # STEP 6: FINAL STATUS
+    # --------------------------------------------------------
+
+    - name: Confirm provisioning completion
+      ansible.builtin.debug:
+        msg:
+          - "FortiGate API provisioning completed successfully."
+          - "Device: {{ inventory_hostname }}"
+          - "Serial: {{ serial }}"
+          - "AWX credential: FortiGate API - {{ serial }}"
