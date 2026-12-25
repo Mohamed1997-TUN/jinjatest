@@ -1,4 +1,4 @@
-
+```yaml
 ---
 - name: Test FortiGate SSH connectivity
   hosts: localhost
@@ -13,10 +13,10 @@
       ansible.builtin.assert:
         that:
           - fortigate_host is defined
-          - fortigate_username is defined
+          - fortigate_user is defined
           - fortigate_password is defined
           - fortigate_host | length > 0
-          - fortigate_username | length > 0
+          - fortigate_user | length > 0
           - fortigate_password | length > 0
         fail_msg: "Required FortiGate connection variables are missing."
       no_log: true
@@ -44,3 +44,4 @@
     - name: Display test result
       ansible.builtin.debug:
         msg: "{{ ssh_test.stdout_lines }}"
+```
