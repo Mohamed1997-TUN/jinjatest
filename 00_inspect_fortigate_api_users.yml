@@ -1,7 +1,7 @@
 
 ---
 # ============================================================
-# PLAY 1: Discover FortiGate targets from NetBox dynamic inventory
+# PLAY 1: Discover FortiGate targets from NetBox
 # ============================================================
 
 - name: Discover FortiGate targets from NetBox
@@ -36,7 +36,26 @@
   tasks:
 
     # --------------------------------------------------------
-    # Verify required NetBox and SSH credential variables
+    # Diagnose credential variable availability
+    # No secret values are displayed
+    # --------------------------------------------------------
+
+    - name: Diagnose SSH credential variable availability
+      ansible.builtin.debug:
+        msg:
+          - "Inventory host: {{ inventory_hostname }}"
+          - "Management IP defined: {{ ansible_host is defined }}"
+          - "ansible_user defined: {{ ansible_user is defined }}"
+          - "ansible_password defined: {{ ansible_password is defined }}"
+          - "ansible_ssh_user defined: {{ ansible_ssh_user is defined }}"
+          - "ansible_ssh_pass defined: {{ ansible_ssh_pass is defined }}"
+          - "NetBox serial defined: {{ serial is defined }}"
+          - >-
+            Configured username:
+            {{ ansible_user | default(ansible_ssh_user | default('not available')) }}
+
+    # --------------------------------------------------------
+    # Validate connection information
     # --------------------------------------------------------
 
     - name: Validate required connection variables
@@ -44,23 +63,26 @@
         that:
           - ansible_host is defined
           - ansible_host | length > 0
-          - ansible_user is defined
-          - ansible_user | length > 0
-          - ansible_password is defined
-          - ansible_password | length > 0
           - serial is defined
           - serial | length > 0
+          - >-
+            (ansible_user is defined and ansible_user | length > 0)
+            or
+            (ansible_ssh_user is defined and ansible_ssh_user | length > 0)
+          - >-
+            (ansible_password is defined and ansible_password | length > 0)
+            or
+            (ansible_ssh_pass is defined and ansible_ssh_pass | length > 0)
         fail_msg: >-
-          Missing management IP, SSH username, SSH password,
-          or NetBox serial number.
+          Required FortiGate connection variables are unavailable.
+          Check the attached AWX Machine credential.
         success_msg: "Required connection variables are available."
-      no_log: true
 
     # --------------------------------------------------------
-    # Check Paramiko availability in AWX execution environment
+    # Check Paramiko availability
     # --------------------------------------------------------
 
-    - name: Check Paramiko availability
+    - name: Check Paramiko availability in AWX
       ansible.builtin.command:
         argv:
           - python3
@@ -74,10 +96,22 @@
         msg: "Paramiko version: {{ paramiko_check.stdout }}"
 
     # --------------------------------------------------------
-    # Read FortiGate identity and inspect API administrators
+    # Resolve credential variable names
     # --------------------------------------------------------
 
-    - name: Read FortiGate identity and API administrators
+    - name: Set SSH connection facts
+      ansible.builtin.set_fact:
+        fgt_ssh_username: >-
+          {{ ansible_user | default(ansible_ssh_user) }}
+        fgt_ssh_password: >-
+          {{ ansible_password | default(ansible_ssh_pass) }}
+      no_log: true
+
+    # --------------------------------------------------------
+    # Read identity and inspect API administrators
+    # --------------------------------------------------------
+
+    - name: Inspect FortiGate through Paramiko
       ansible.builtin.command:
         argv:
           - python3
@@ -86,8 +120,8 @@
           {{
             {
               'host': ansible_host,
-              'username': ansible_user,
-              'password': ansible_password,
+              'username': fgt_ssh_username,
+              'password': fgt_ssh_password,
               'expected_serial': serial
             } | to_json
           }}
@@ -99,6 +133,6 @@
     # Display safe inspection result
     # --------------------------------------------------------
 
-    - name: Display safe inspection result
+    - name: Display inspection result
       ansible.builtin.debug:
         msg: "{{ inspection.stdout }}"
