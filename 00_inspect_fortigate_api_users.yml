@@ -1,8 +1,28 @@
 
 ---
-- name: Read-only FortiGate API administrator inspection
+- name: Discover FortiGate targets from NetBox
+  hosts: all
+  gather_facts: false
+
+  tasks:
+    - name: Select active Fortinet firewalls
+      ansible.builtin.group_by:
+        key: fortigate_bootstrap_targets
+      when:
+        - "'fortinet' in (manufacturers | default([]))"
+        - "'firewall' in (device_roles | default([]))"
+        - "'fgtvm' in (device_types | default([]))"
+        - "'fortinet' in (platforms | default([]))"
+        - (status | default({})).get('value', '') == 'active'
+        - ansible_host is defined
+        - ansible_host | length > 0
+        - serial is defined
+        - serial | length > 0
+
+- name: Inspect FortiGate API administrators
   hosts: fortigate_bootstrap_targets
   gather_facts: false
+  serial: 1
 
   vars:
     ansible_connection: ansible.netcommon.network_cli
@@ -25,9 +45,7 @@
           - >-
             ('Serial-Number: ' ~ serial)
             in fortigate_status.stdout
-        fail_msg: >-
-          FortiGate serial does not match NetBox.
-          API administrator inspection stopped.
+        fail_msg: "FortiGate identity does not match NetBox."
         success_msg: "FortiGate identity matches NetBox."
 
     - name: Read configured API administrators
