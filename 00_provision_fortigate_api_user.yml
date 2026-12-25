@@ -32,13 +32,23 @@
 
   vars:
     helper_path: "{{ playbook_dir }}/scripts/provision_fortigate_api_user.py"
+
     awx_credential_type_id: 31
     awx_organization_id: 1
+
+    # SSH credentials from AWX Machine credential
+    ssh_username_value: "{{ hostvars[inventory_hostname]['ansible_user'] }}"
+    ssh_password_value: "{{ hostvars[inventory_hostname]['ansible_password'] }}"
+
+    # AWX REST API credential environment
+    awx_url_value: "{{ lookup('env', 'AWX_API_URL') }}"
+    awx_username_value: "{{ lookup('env', 'AWX_API_USERNAME') }}"
+    awx_password_value: "{{ lookup('env', 'AWX_API_PASSWORD') }}"
 
   tasks:
 
     # --------------------------------------------------------
-    # STEP 1: DIAGNOSTIC - CHECK VARIABLE AVAILABILITY
+    # STEP 1: DIAGNOSTIC - VARIABLE AVAILABILITY
     # --------------------------------------------------------
 
     - name: Check credential and inventory variable availability
@@ -46,11 +56,13 @@
         msg:
           fortigate_ip_available: "{{ ansible_host is defined }}"
           serial_available: "{{ serial is defined }}"
-          ssh_username_available: "{{ ansible_user is defined }}"
-          ssh_password_available: "{{ ansible_password is defined }}"
-          awx_url_available: "{{ lookup('env', 'AWX_API_URL') | length > 0 }}"
-          awx_username_available: "{{ lookup('env', 'AWX_API_USERNAME') | length > 0 }}"
-          awx_password_available: "{{ lookup('env', 'AWX_API_PASSWORD') | length > 0 }}"
+          ssh_username_present: "{{ 'ansible_user' in hostvars[inventory_hostname] }}"
+          ssh_password_present: "{{ 'ansible_password' in hostvars[inventory_hostname] }}"
+          ssh_legacy_user_present: "{{ 'ansible_ssh_user' in hostvars[inventory_hostname] }}"
+          ssh_legacy_password_present: "{{ 'ansible_ssh_pass' in hostvars[inventory_hostname] }}"
+          awx_url_available: "{{ awx_url_value | length > 0 }}"
+          awx_username_available: "{{ awx_username_value | length > 0 }}"
+          awx_password_available: "{{ awx_password_value | length > 0 }}"
 
     # --------------------------------------------------------
     # STEP 2: VALIDATE PREREQUISITES
@@ -61,16 +73,17 @@
         that:
           - ansible_host is defined
           - serial is defined
-          - ansible_user is defined
-          - ansible_password is defined
-          - lookup('env', 'AWX_API_URL') | length > 0
-          - lookup('env', 'AWX_API_USERNAME') | length > 0
-          - lookup('env', 'AWX_API_PASSWORD') | length > 0
+          - ssh_username_value | length > 0
+          - ssh_password_value | length > 0
+          - awx_url_value | length > 0
+          - awx_username_value | length > 0
+          - awx_password_value | length > 0
         fail_msg: "One or more provisioning prerequisites are missing."
         success_msg: "All provisioning prerequisites are available."
+      no_log: true
 
     # --------------------------------------------------------
-    # STEP 3: CHECK HELPER SCRIPT
+    # STEP 3: VERIFY HELPER SCRIPT
     # --------------------------------------------------------
 
     - name: Check provisioning helper exists
@@ -83,13 +96,13 @@
         that:
           - helper_file.stat.exists
           - helper_file.stat.isreg
-        fail_msg: "Provisioning helper script is missing."
+        fail_msg: "FortiGate provisioning helper script is missing."
 
     # --------------------------------------------------------
-    # STEP 4: CHECK PARAMIKO
+    # STEP 4: VERIFY PARAMIKO
     # --------------------------------------------------------
 
-    - name: Verify Paramiko availability
+    - name: Verify Python and Paramiko availability
       ansible.builtin.command:
         argv:
           - python3
@@ -105,10 +118,10 @@
         fail_msg: "Paramiko is unavailable in the execution environment."
 
     # --------------------------------------------------------
-    # STEP 5: PROVISION API USER AND STORE TOKEN IN AWX
+    # STEP 5: PROVISION FORTIGATE API USER
     # --------------------------------------------------------
 
-    - name: Provision FortiGate API user and store token
+    - name: Provision FortiGate API user and store token in AWX
       ansible.builtin.command:
         argv:
           - python3
@@ -121,13 +134,13 @@
           expected_serial: "{{ serial }}"
 
           # FortiGate SSH authentication
-          ssh_username: "{{ ansible_user }}"
-          ssh_password: "{{ ansible_password }}"
+          ssh_username: "{{ ssh_username_value }}"
+          ssh_password: "{{ ssh_password_value }}"
 
           # AWX REST API authentication
-          awx_url: "{{ lookup('env', 'AWX_API_URL') }}"
-          awx_username: "{{ lookup('env', 'AWX_API_USERNAME') }}"
-          awx_password: "{{ lookup('env', 'AWX_API_PASSWORD') }}"
+          awx_url: "{{ awx_url_value }}"
+          awx_username: "{{ awx_username_value }}"
+          awx_password: "{{ awx_password_value }}"
 
           # AWX credential storage
           credential_type_id: "{{ awx_credential_type_id }}"
