@@ -1,0 +1,36 @@
+
+---
+- name: Discover FortiGate devices from NetBox
+  hosts: all
+  gather_facts: false
+
+  tasks:
+    - name: Identify eligible FortiGate devices
+      ansible.builtin.group_by:
+        key: fortigate_bootstrap_targets
+      when:
+        - "'fortinet' in (manufacturers | default([]))"
+        - "'firewall' in (device_roles | default([]))"
+        - "'fgtvm' in (device_types | default([]))"
+        - "'fortinet' in (platforms | default([]))"
+        - (status | default({})).get('value', '') == 'active'
+        - ansible_host is defined
+        - ansible_host | length > 0
+        - serial is defined
+        - serial | length > 0
+
+- name: Display discovered FortiGate targets
+  hosts: fortigate_bootstrap_targets
+  gather_facts: false
+
+  tasks:
+    - name: Display target identity
+      ansible.builtin.debug:
+        msg:
+          hostname: "{{ inventory_hostname }}"
+          management_ip: "{{ ansible_host }}"
+          serial: "{{ serial }}"
+          manufacturer: "{{ manufacturers }}"
+          role: "{{ device_roles }}"
+          device_type: "{{ device_types }}"
+          platform: "{{ platforms }}"
