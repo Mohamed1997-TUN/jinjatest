@@ -1,40 +1,46 @@
 
 ---
-- name: Test read-only SSH connectivity to FortiGate
-  hosts: fortigates
+- name: Test FortiGate SSH connectivity
+  hosts: localhost
+  connection: local
   gather_facts: false
-  connection: ansible.netcommon.network_cli
 
-  vars:
-    ansible_network_os: fortinet.fortios.fortios
-    ansible_command_timeout: 30
+  vars_files:
+    - vars/fortigate.vars
 
   tasks:
-    - name: Execute read-only FortiGate system status command
-      ansible.netcommon.cli_command:
-        command: get system status
-      register: fortigate_status
-      changed_when: false
-
-    - name: Confirm FortiGate identity and version
+    - name: Validate FortiGate variables
       ansible.builtin.assert:
         that:
-          - fortigate_status.stdout is defined
-          - "'Version:' in fortigate_status.stdout"
-          - "'FortiGate' in fortigate_status.stdout"
-        fail_msg: >-
-          SSH connected, but the returned output did not confirm
-          FortiGate system identity.
+          - fortigate_host is defined
+          - fortigate_username is defined
+          - fortigate_password is defined
+          - fortigate_host | length > 0
+          - fortigate_username | length > 0
+          - fortigate_password | length > 0
+        fail_msg: "Required FortiGate connection variables are missing."
+      no_log: true
 
-    - name: Display connection result
+    - name: Test SSH port availability
+      ansible.builtin.wait_for:
+        host: "{{ fortigate_host }}"
+        port: 22
+        timeout: 10
+        state: started
+
+    - name: Execute read-only FortiGate SSH test
+      ansible.builtin.command:
+        argv:
+          - python3
+          - scripts/test_fortigate_ssh.py
+      environment:
+        FGT_HOST: "{{ fortigate_host }}"
+        FGT_USERNAME: "{{ fortigate_user }}"
+        FGT_PASSWORD: "{{ fortigate_password }}"
+      register: ssh_test
+      changed_when: false
+      no_log: true
+
+    - name: Display test result
       ansible.builtin.debug:
-        msg:
-          - "SSH authentication: SUCCESS"
-          - "Target: {{ inventory_hostname }}"
-          - "Read-only CLI command: SUCCESS"
-          - "FortiGate identity: CONFIRMED"
-          - >-
-            FortiOS version:
-            {{ fortigate_status.stdout
-               | regex_search('Version:.*', multiline=True)
-               | default('Version not extracted') }}
+        msg: "{{ ssh_test.stdout_lines }}"
