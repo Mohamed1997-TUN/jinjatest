@@ -1,18 +1,20 @@
 
 ---
-- name: Test FortiGate REST API connectivity
+- name: Validate FortiGate REST API connectivity
   hosts: localhost
   connection: local
   gather_facts: false
 
   vars:
     fortigate_host: "192.168.101.135"
+    api_token: "{{ lookup('env', 'FGT_API_TOKEN') }}"
 
   tasks:
-    - name: Verify API token is available
+
+    - name: Validate API token availability
       ansible.builtin.assert:
         that:
-          - lookup('env', 'FGT_API_TOKEN') | length > 0
+          - api_token | length > 0
         fail_msg: "FortiGate API token is unavailable."
         success_msg: "FortiGate API token is available."
       no_log: true
@@ -22,14 +24,17 @@
         url: "https://{{ fortigate_host }}/api/v2/monitor/system/status"
         method: GET
         headers:
-          Authorization: "Bearer {{ lookup('env', 'FGT_API_TOKEN') }}"
+          Authorization: "Bearer {{ api_token }}"
         validate_certs: false
         return_content: false
         status_code: 200
-      register: fortigate_api_result
+        timeout: 15
+      register: api_response
       no_log: true
 
-    - name: Display API connectivity result
+    - name: Display API validation result
       ansible.builtin.debug:
-        msg: "FortiGate REST API authentication successful."
-      when: fortigate_api_result.status == 200
+        msg:
+          - "FortiGate REST API authentication successful."
+          - "FortiGate address: {{ fortigate_host }}"
+          - "HTTP status: {{ api_response.status }}"
