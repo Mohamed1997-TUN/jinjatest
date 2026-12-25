@@ -5,349 +5,239 @@
   gather_facts: false
 
   vars_files:
-    - vars/secrets.yml
     - vars/fortimanager.vars
-    - vars/firewalls.vars
 
   vars:
     central_management_endpoint: "/api/v2/cmdb/system/central-management?vdom=root"
 
-    central_management_current: []
-    central_management_verified: []
+    # Token injected by the AWX FortiGate API Token credential.
+    fortigate_api_token: "{{ lookup('env', 'FGT_API_TOKEN') }}"
+
+    # Initial test target: only the provisioned FortiGate.
+    target_firewall:
+      hostname: "dhia-staline"
+      serial: "FGVMEVP1_E5VM0ED"
+      management_ip: "192.168.101.135"
+      management_mask: "255.255.255.0"
 
   tasks:
 
     # =========================================================
-    # 1. CHECK FORTIMANAGER VARIABLES
+    # 1. VALIDATE CONFIGURATION
     # =========================================================
 
-    - name: Check FortiManager variables
+    - name: Validate FortiManager and API variables
       ansible.builtin.assert:
         that:
           - fortimanager_host is defined
           - fortimanager_host | length > 0
           - fortimanager_serial is defined
           - fortimanager_serial | length > 0
-        fail_msg: "FortiManager variables are missing."
-
-    - name: Display FortiManager destination
-      ansible.builtin.debug:
-        msg:
-          - "FortiManager IP: {{ fortimanager_host }}"
-          - "FortiManager serial: {{ fortimanager_serial }}"
-
-    # =========================================================
-    # 2. CHECK FIREWALL CONFIGURATION
-    # =========================================================
-
-    - name: Check firewall configuration
-      ansible.builtin.assert:
-        that:
-          - firewalls is defined
-          - firewalls | length > 0
-          - item.hostname is defined
-          - item.management_ip is defined
-          - item.serial is defined
-          - item.api_token is defined
-          - item.api_token | length > 0
-        fail_msg: "Incomplete firewall configuration."
-      loop: "{{ firewalls }}"
-      loop_control:
-        label: "{{ item.hostname | default('Unknown firewall') }}"
+          - fortigate_api_token is defined
+          - fortigate_api_token | length > 0
+        fail_msg: "Missing FortiManager configuration or AWX API token."
       no_log: true
 
-    - name: Display firewall targets
+    - name: Display onboarding target
       ansible.builtin.debug:
         msg:
-          - "Firewall: {{ item.hostname }}"
-          - "Serial: {{ item.serial }}"
-          - "Management IP: {{ item.management_ip }}"
-      loop: "{{ firewalls }}"
-      loop_control:
-        label: "{{ item.hostname }}"
+          - "Firewall: {{ target_firewall.hostname }}"
+          - "Serial: {{ target_firewall.serial }}"
+          - "Management IP: {{ target_firewall.management_ip }}"
+          - "FortiManager: {{ fortimanager_host }}"
+          - "FortiManager serial: {{ fortimanager_serial }}"
+          - "Protocol: HTTP"
 
     # =========================================================
-    # 3. TEST API CONNECTIVITY FROM AWX
+    # 2. CHECK REST API AUTHENTICATION
     # =========================================================
 
-    - name: Get current FortiGate Central Management configuration
+    - name: Query FortiGate Central Management configuration
       ansible.builtin.uri:
-        url: "http://{{ item.management_ip }}{{ central_management_endpoint }}"
+        url: "http://{{ target_firewall.management_ip }}{{ central_management_endpoint }}"
         method: GET
-
         headers:
-          Authorization: "Bearer {{ item.api_token }}"
+          Authorization: "Bearer {{ fortigate_api_token }}"
           Accept: "application/json"
-
         validate_certs: false
         use_proxy: false
         return_content: true
         timeout: 15
-
         status_code:
           - 200
           - 401
           - 403
           - 404
           - 500
-
-      loop: "{{ firewalls }}"
-      loop_control:
-        label: "{{ item.hostname }} ({{ item.management_ip }})"
-
       register: central_management_get
-
       changed_when: false
       failed_when: false
       no_log: true
 
-    # =========================================================
-    # 4. DISPLAY API DIAGNOSTICS
-    # =========================================================
-
-    - name: Display FortiGate API diagnostic results
+    - name: Display sanitized API connectivity result
       ansible.builtin.debug:
         msg:
-          - "=========================================="
-          - "Firewall: {{ item.item.hostname }}"
-          - "Management IP: {{ item.item.management_ip }}"
-          - "HTTP status: {{ item.status | default('N/A') }}"
-          - "API status: {{ item.json.status | default('Unknown') }}"
-          - "Error: {{ item.msg | default('None') }}"
-          - "=========================================="
-      loop: "{{ central_management_get.results }}"
-      loop_control:
-        label: "{{ item.item.hostname }}"
+          - "Firewall: {{ target_firewall.hostname }}"
+          - "HTTP status: {{ central_management_get.status | default(-1) }}"
+          - >-
+            API response:
+            {{
+              'Received'
+              if central_management_get.json is defined
+              else 'No valid JSON response'
+            }}
+
+    - name: Confirm REST API authentication
+      ansible.builtin.assert:
+        that:
+          - central_management_get.status | default(-1) | int == 200
+          - central_management_get.json is defined
+          - central_management_get.json.status | default('') == 'success'
+        fail_msg: >-
+          FortiGate REST API authentication failed.
+          Check the AWX credential association, token and trusted host.
+      no_log: true
 
     # =========================================================
-    # 5. INITIALIZE SUCCESSFUL API RESPONSES
-    # =========================================================
-
-    - name: Initialize current Central Management results
-      ansible.builtin.set_fact:
-        central_management_current: []
-
-    - name: Parse reachable FortiGate responses
-      ansible.builtin.set_fact:
-        central_management_current: >-
-          {{
-            central_management_current +
-            [
-              {
-                'firewall': item.item,
-                'response': item.json,
-                'status_code': item.status
-              }
-            ]
-          }}
-      loop: "{{ central_management_get.results }}"
-      loop_control:
-        label: "{{ item.item.hostname }}"
-      when:
-        - item.status | default(0) | int == 200
-        - item.json is defined
-        - item.json.status | default('') == 'success'
-
-    # =========================================================
-    # 6. DISPLAY API FAILURES
-    # =========================================================
-
-    - name: Display FortiGate API problems
-      ansible.builtin.debug:
-        msg:
-          - "Firewall: {{ item.item.hostname }}"
-          - "Management IP: {{ item.item.management_ip }}"
-          - "HTTP status: {{ item.status | default('N/A') }}"
-          - "Error: {{ item.msg | default('API response was not successful') }}"
-      loop: "{{ central_management_get.results }}"
-      loop_control:
-        label: "{{ item.item.hostname }}"
-      when: >
-        item.status | default(0) | int != 200
-        or
-        item.json is not defined
-        or
-        item.json.status | default('') != 'success'
-
-    # =========================================================
-    # 7. DISPLAY CURRENT CENTRAL MANAGEMENT CONFIGURATION
+    # 3. INSPECT CURRENT CONFIGURATION
     # =========================================================
 
     - name: Display current Central Management configuration
       ansible.builtin.debug:
         msg:
-          - "Firewall: {{ item.firewall.hostname }}"
-          - "Serial: {{ item.firewall.serial }}"
-          - "Current type: {{ item.response.results.type | default('unknown') }}"
-          - "Current FortiManager: {{ item.response.results.fmg | default('') }}"
-          - "Current FortiManager serial: {{ item.response.results['serial-number'] | default('') }}"
-      loop: "{{ central_management_current }}"
-      loop_control:
-        label: "{{ item.firewall.hostname }}"
+          - "Current type: {{ central_management_get.json.results.type | default('unknown') }}"
+          - "Current FortiManager: {{ central_management_get.json.results.fmg | default('') }}"
+          - "Current FortiManager serial: {{ central_management_get.json.results['serial-number'] | default('') }}"
+
+    - name: Determine whether configuration is required
+      ansible.builtin.set_fact:
+        central_management_needs_update: >-
+          {{
+            central_management_get.json.results.type | default('none') != 'fortimanager'
+            or
+            central_management_get.json.results.fmg | default('') != fortimanager_host
+            or
+            central_management_get.json.results['serial-number'] | default('') != fortimanager_serial
+          }}
 
     # =========================================================
-    # 8. CONFIGURE CENTRAL MANAGEMENT
+    # 4. CONFIGURE FORTIMANAGER CENTRAL MANAGEMENT
     # =========================================================
 
     - name: Configure FortiGate Central Management
       ansible.builtin.uri:
-        url: "http://{{ item.firewall.management_ip }}{{ central_management_endpoint }}"
+        url: "http://{{ target_firewall.management_ip }}{{ central_management_endpoint }}"
         method: PUT
-
         headers:
-          Authorization: "Bearer {{ item.firewall.api_token }}"
+          Authorization: "Bearer {{ fortigate_api_token }}"
           Content-Type: "application/json"
           Accept: "application/json"
-
         body_format: json
-
         body:
           type: "fortimanager"
           fmg: "{{ fortimanager_host }}"
           serial-number: "{{ fortimanager_serial }}"
-
         validate_certs: false
         use_proxy: false
         return_content: true
         timeout: 15
-
         status_code:
           - 200
           - 201
-
-      loop: "{{ central_management_current }}"
-      loop_control:
-        label: "{{ item.firewall.hostname }}"
-
       register: central_management_config
-
-      changed_when: true
+      changed_when: >-
+        central_management_config.status | default(0) | int in [200, 201]
       failed_when: false
       no_log: true
+      when: central_management_needs_update | bool
 
-      when: >
-        item.response.results.type | default('none') != 'fortimanager'
-        or
-        item.response.results.fmg | default('') != fortimanager_host
-        or
-        item.response.results['serial-number'] | default('') != fortimanager_serial
-
-    # =========================================================
-    # 9. DISPLAY CONFIGURATION REQUEST RESULTS
-    # =========================================================
-
-    - name: Display Central Management configuration results
+    - name: Display configuration request result
       ansible.builtin.debug:
         msg:
-          - "Firewall: {{ item.item.firewall.hostname }}"
-          - "HTTP status: {{ item.status | default('N/A') }}"
-          - "API status: {{ item.json.status | default('Unknown') }}"
-          - "Error: {{ item.msg | default('None') }}"
-      loop: "{{ central_management_config.results | default([]) }}"
-      loop_control:
-        label: "{{ item.item.firewall.hostname }}"
-      when: not (item.skipped | default(false))
+          - "Firewall: {{ target_firewall.hostname }}"
+          - "Configuration request: {{ 'Submitted' if central_management_needs_update else 'Already configured' }}"
+          - >-
+            HTTP status:
+            {{
+              central_management_config.status | default('Not required')
+              if central_management_needs_update
+              else 'Not required'
+            }}
+
+    - name: Confirm configuration request succeeded
+      ansible.builtin.assert:
+        that:
+          - >-
+            not (central_management_needs_update | bool)
+            or
+            central_management_config.status | default(0) | int in [200, 201]
+          - >-
+            not (central_management_needs_update | bool)
+            or
+            central_management_config.json.status | default('') == 'success'
+        fail_msg: "FortiGate Central Management configuration request failed."
+      when: central_management_needs_update | bool
+      no_log: true
 
     # =========================================================
-    # 10. VERIFY CENTRAL MANAGEMENT CONFIGURATION
+    # 5. VERIFY CONFIGURATION FROM FORTIGATE
     # =========================================================
 
     - name: Verify FortiGate Central Management configuration
       ansible.builtin.uri:
-        url: "http://{{ item.firewall.management_ip }}{{ central_management_endpoint }}"
+        url: "http://{{ target_firewall.management_ip }}{{ central_management_endpoint }}"
         method: GET
-
         headers:
-          Authorization: "Bearer {{ item.firewall.api_token }}"
+          Authorization: "Bearer {{ fortigate_api_token }}"
           Accept: "application/json"
-
         validate_certs: false
         use_proxy: false
         return_content: true
         timeout: 15
-
         status_code:
           - 200
           - 401
           - 403
           - 404
           - 500
-
-      loop: "{{ central_management_current }}"
-      loop_control:
-        label: "{{ item.firewall.hostname }}"
-
       register: central_management_verify
-
       changed_when: false
       failed_when: false
       no_log: true
 
     # =========================================================
-    # 11. INITIALIZE VERIFIED RESULTS
+    # 6. VERIFY EXPECTED VALUES
     # =========================================================
 
-    - name: Initialize verified Central Management results
-      ansible.builtin.set_fact:
-        central_management_verified: []
-
-    - name: Parse verification responses
-      ansible.builtin.set_fact:
-        central_management_verified: >-
-          {{
-            central_management_verified +
-            [
-              {
-                'firewall': item.item.firewall,
-                'response': item.json | default({}),
-                'status_code': item.status | default(0)
-              }
-            ]
-          }}
-      loop: "{{ central_management_verify.results }}"
-      loop_control:
-        label: "{{ item.item.firewall.hostname }}"
-      when:
-        - item.status | default(0) | int == 200
-        - item.json is defined
+    - name: Assert final Central Management configuration
+      ansible.builtin.assert:
+        that:
+          - central_management_verify.status | default(-1) | int == 200
+          - central_management_verify.json is defined
+          - central_management_verify.json.status | default('') == 'success'
+          - central_management_verify.json.results.type | default('') == 'fortimanager'
+          - central_management_verify.json.results.fmg | default('') == fortimanager_host
+          - central_management_verify.json.results['serial-number'] | default('') == fortimanager_serial
+        fail_msg: >-
+          Central Management verification failed.
+          The FortiGate is not confirmed as integrated with FortiManager.
+      no_log: true
 
     # =========================================================
-    # 12. DISPLAY FINAL RESULTS
+    # 7. FINAL RESULT
     # =========================================================
 
-    - name: Display final Central Management results
+    - name: Display successful integration
       ansible.builtin.debug:
         msg:
           - "=========================================="
-          - "STEP 00 - CENTRAL MANAGEMENT RESULT"
+          - "FORTIGATE ONBOARDING SUCCESSFUL"
           - "=========================================="
-          - "Firewall: {{ item.firewall.hostname }}"
-          - "Serial: {{ item.firewall.serial }}"
-          - "Management IP: {{ item.firewall.management_ip }}"
-          - >-
-            {{
-              'CONFIGURED'
-              if (
-                item.status_code == 200
-                and item.response.status | default('') == 'success'
-                and item.response.results.type | default('none') == 'fortimanager'
-                and item.response.results.fmg | default('') == fortimanager_host
-                and item.response.results['serial-number'] | default('') == fortimanager_serial
-              )
-              else
-              'CONFIGURATION MISSING OR INCORRECT'
-            }}
+          - "Firewall: {{ target_firewall.hostname }}"
+          - "Serial: {{ target_firewall.serial }}"
+          - "Management IP: {{ target_firewall.management_ip }}"
+          - "FortiManager: {{ fortimanager_host }}"
+          - "FortiManager serial: {{ fortimanager_serial }}"
+          - "REST API authentication: SUCCESS"
+          - "Central Management configuration: VERIFIED"
           - "=========================================="
-      loop: "{{ central_management_verified }}"
-      loop_control:
-        label: "{{ item.firewall.hostname }}"
-
-    # =========================================================
-    # 14. FINAL SUCCESS MESSAGE
-    # =========================================================
-
-    - name: Display final success message
-      ansible.builtin.debug:
-        msg: >-
-          All {{ firewalls | length }} FortiGates are successfully
-          configured and verified with FortiManager.
