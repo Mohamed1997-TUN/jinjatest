@@ -1,0 +1,60 @@
+---
+- name: Discover and provision FortiGate API administrator
+  hosts: all
+  gather_facts: false
+  strategy: linear
+  serial: 1
+
+  vars:
+    expected_manufacturer: fortinet
+    expected_device_role: firewall
+    awx_credential_type_id: 31
+    awx_organization_id: 1
+
+  tasks:
+    - name: Select FortiGate targets
+      ansible.builtin.group_by:
+        key: fortigate_api_provision_targets
+      when:
+        - "'fortinet' in (manufacturers | default([]) | map('lower') | list)"
+        - "'firewall' in (device_roles | default([]) | map('lower') | list)"
+        - ansible_host is defined
+        - serial is defined
+
+- name: Provision API administrator on selected FortiGates
+  hosts: fortigate_api_provision_targets
+  gather_facts: false
+  connection: local
+  serial: 1
+
+  vars:
+    helper_path: "{{ playbook_dir }}/scripts/provision_fortigate_api_user.py"
+
+  tasks:
+    - name: Provision FortiGate API user and save token in AWX
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ helper_path }}"
+        stdin: "{{ provision_config | to_json }}"
+        stdin_add_newline: true
+      vars:
+        provision_config:
+          host: "{{ ansible_host }}"
+          expected_serial: "{{ serial }}"
+          ssh_username: "{{ hostvars[inventory_hostname].ansible_user }}"
+          ssh_password: "{{ hostvars[inventory_hostname].ansible_password }}"
+          awx_url: "{{ lookup('env', 'AWX_API_URL') }}"
+          awx_username: "{{ lookup('env', 'AWX_API_USERNAME') }}"
+          awx_password: "{{ lookup('env', 'AWX_API_PASSWORD') }}"
+          credential_type_id: 31
+          organization_id: 1
+          credential_name: "FortiGate API - {{ serial }}"
+      register: provisioning_result
+      changed_when: provisioning_result.rc == 0
+      no_log: true
+
+    - name: Display sanitized provisioning result
+      ansible.builtin.debug:
+        msg: "{{ provisioning_result.stdout_lines }}"
+      when: provisioning_result.rc == 0
