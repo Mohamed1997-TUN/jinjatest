@@ -1,0 +1,52 @@
+
+---
+- name: Read-only FortiGate API administrator inspection
+  hosts: fortigate_bootstrap_targets
+  gather_facts: false
+
+  vars:
+    ansible_connection: ansible.netcommon.network_cli
+    ansible_network_os: fortinet.fortios.fortios
+    ansible_command_timeout: 30
+
+  tasks:
+    - name: Read FortiGate system identity
+      ansible.netcommon.cli_command:
+        command: get system status
+      register: fortigate_status
+      changed_when: false
+      no_log: true
+
+    - name: Verify FortiGate serial against NetBox
+      ansible.builtin.assert:
+        that:
+          - serial is defined
+          - serial | length > 0
+          - >-
+            ('Serial-Number: ' ~ serial)
+            in fortigate_status.stdout
+        fail_msg: >-
+          FortiGate serial does not match NetBox.
+          API administrator inspection stopped.
+        success_msg: "FortiGate identity matches NetBox."
+
+    - name: Read configured API administrators
+      ansible.netcommon.cli_command:
+        command: show system api-user
+      register: api_users
+      changed_when: false
+      no_log: true
+
+    - name: Check whether ansible_api exists
+      ansible.builtin.set_fact:
+        ansible_api_exists: >-
+          {{ 'edit "ansible_api"' in api_users.stdout }}
+
+    - name: Display safe inspection result
+      ansible.builtin.debug:
+        msg:
+          - "Inventory host: {{ inventory_hostname }}"
+          - "Management IP: {{ ansible_host }}"
+          - "NetBox serial: {{ serial }}"
+          - "FortiGate identity: verified"
+          - "API administrator ansible_api exists: {{ ansible_api_exists }}"
