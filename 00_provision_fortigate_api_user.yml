@@ -19,7 +19,7 @@
         - serial is defined
 
 # ============================================================
-# PLAY 2: PROVISION FORTIGATE API ADMINISTRATOR
+# PLAY 2: PROVISION AND ASSOCIATE API CREDENTIAL
 # ============================================================
 
 - name: Provision FortiGate API administrator
@@ -36,11 +36,16 @@
     awx_credential_type_id: 31
     awx_organization_id: 1
 
-    # FortiGate SSH credential
+    # Downstream AWX job templates
+    downstream_job_template_ids:
+      - 26
+      - 18
+
+    # FortiGate SSH custom credential
     fgt_ssh_username: "{{ lookup('env', 'FGT_SSH_USERNAME') }}"
     fgt_ssh_password: "{{ lookup('env', 'FGT_SSH_PASSWORD') }}"
 
-    # AWX REST API credential
+    # AWX REST API custom credential
     awx_url_value: "{{ lookup('env', 'AWX_API_URL') }}"
     awx_username_value: "{{ lookup('env', 'AWX_API_USERNAME') }}"
     awx_password_value: "{{ lookup('env', 'AWX_API_PASSWORD') }}"
@@ -61,6 +66,7 @@
           awx_url_available: "{{ awx_url_value | length > 0 }}"
           awx_username_available: "{{ awx_username_value | length > 0 }}"
           awx_password_available: "{{ awx_password_value | length > 0 }}"
+          downstream_templates: "{{ downstream_job_template_ids }}"
 
     # --------------------------------------------------------
     # STEP 2: VALIDATE PREREQUISITES
@@ -76,12 +82,12 @@
           - awx_url_value | length > 0
           - awx_username_value | length > 0
           - awx_password_value | length > 0
-        fail_msg: "Required provisioning credentials are missing."
-        success_msg: "All provisioning credentials are available."
+          - downstream_job_template_ids | length > 0
+        fail_msg: "Required provisioning configuration is missing."
       no_log: true
 
     # --------------------------------------------------------
-    # STEP 3: CHECK HELPER SCRIPT
+    # STEP 3: VERIFY HELPER SCRIPT
     # --------------------------------------------------------
 
     - name: Check provisioning helper exists
@@ -97,7 +103,7 @@
         fail_msg: "Provisioning helper script is missing."
 
     # --------------------------------------------------------
-    # STEP 4: CHECK PARAMIKO
+    # STEP 4: VERIFY PARAMIKO
     # --------------------------------------------------------
 
     - name: Verify Paramiko availability
@@ -116,10 +122,10 @@
         fail_msg: "Paramiko is unavailable."
 
     # --------------------------------------------------------
-    # STEP 5: PROVISION FORTIGATE API USER
+    # STEP 5: PROVISION AND ASSOCIATE CREDENTIAL
     # --------------------------------------------------------
 
-    - name: Provision FortiGate API user and store token
+    - name: Provision API user and associate AWX credential
       ansible.builtin.command:
         argv:
           - python3
@@ -142,6 +148,8 @@
           organization_id: 1
           credential_name: "FortiGate API - {{ serial }}"
 
+          job_template_ids: "{{ downstream_job_template_ids }}"
+
       register: provisioning_result
       changed_when: provisioning_result.rc == 0
       no_log: true
@@ -150,7 +158,7 @@
     # STEP 6: DISPLAY SANITIZED RESULT
     # --------------------------------------------------------
 
-    - name: Display provisioning result
+    - name: Display provisioning and association result
       ansible.builtin.debug:
         msg: "{{ provisioning_result.stdout_lines }}"
       when:
@@ -162,10 +170,11 @@
     # STEP 7: FINAL STATUS
     # --------------------------------------------------------
 
-    - name: Confirm provisioning completion
+    - name: Confirm credential handoff
       ansible.builtin.debug:
         msg:
-          - "FortiGate API provisioning completed."
+          - "FortiGate API provisioning and credential handoff completed."
           - "Device: {{ inventory_hostname }}"
           - "Serial: {{ serial }}"
-          - "AWX credential: FortiGate API - {{ serial }}"
+          - "Credential: FortiGate API - {{ serial }}"
+          - "Downstream templates: {{ downstream_job_template_ids }}"
