@@ -1,21 +1,21 @@
 
 ---
-- name: Diagnose FortiGate REST API connectivity
+- name: Validate FortiGate REST API over HTTP
   hosts: localhost
   connection: local
   gather_facts: false
 
   vars:
     fortigate_host: "192.168.101.135"
-    fortigate_https_port: 443
+    fortigate_http_port: 80
     api_token: "{{ lookup('env', 'FGT_API_TOKEN') }}"
     api_endpoint: "/api/v2/monitor/system/status"
 
   tasks:
 
-    # ========================================================
-    # STEP 1: VALIDATE TOKEN AVAILABILITY
-    # ========================================================
+    # --------------------------------------------------------
+    # STEP 1: VALIDATE TOKEN
+    # --------------------------------------------------------
 
     - name: Validate API token availability
       ansible.builtin.assert:
@@ -25,41 +25,40 @@
         success_msg: "FortiGate API token is available."
       no_log: true
 
-    # ========================================================
-    # STEP 2: TEST TCP CONNECTIVITY
-    # ========================================================
+    # --------------------------------------------------------
+    # STEP 2: TEST TCP PORT 80
+    # --------------------------------------------------------
 
-    - name: Test TCP connection to FortiGate HTTPS port
+    - name: Test FortiGate HTTP connectivity
       ansible.builtin.wait_for:
         host: "{{ fortigate_host }}"
-        port: "{{ fortigate_https_port }}"
+        port: "{{ fortigate_http_port }}"
         state: started
         connect_timeout: 5
         timeout: 10
       register: tcp_test
       failed_when: false
 
-    - name: Display TCP connectivity result
+    - name: Display TCP diagnostic
       ansible.builtin.debug:
         msg:
-          fortigate_ip: "{{ fortigate_host }}"
-          tcp_port: "{{ fortigate_https_port }}"
+          destination: "{{ fortigate_host }}"
+          protocol: HTTP
+          port: "{{ fortigate_http_port }}"
           tcp_connection: >-
             {{ 'SUCCESS' if tcp_test.state | default('') == 'started'
                else 'FAILED' }}
-          tcp_error: "{{ tcp_test.msg | default('No error reported') }}"
 
-    # ========================================================
-    # STEP 3: TEST FORTIGATE REST API
-    # ========================================================
+    # --------------------------------------------------------
+    # STEP 3: QUERY FORTIGATE REST API OVER HTTP
+    # --------------------------------------------------------
 
     - name: Query FortiGate system status
       ansible.builtin.uri:
-        url: "https://{{ fortigate_host }}:{{ fortigate_https_port }}{{ api_endpoint }}"
+        url: "http://{{ fortigate_host }}:{{ fortigate_http_port }}{{ api_endpoint }}"
         method: GET
         headers:
           Authorization: "Bearer {{ api_token }}"
-        validate_certs: false
         return_content: false
         status_code:
           - 200
@@ -73,38 +72,39 @@
       failed_when: false
       no_log: true
 
-    # ========================================================
-    # STEP 4: DISPLAY SANITIZED DIAGNOSTICS
-    # ========================================================
+    # --------------------------------------------------------
+    # STEP 4: DISPLAY SANITIZED DIAGNOSTIC
+    # --------------------------------------------------------
 
-    - name: Display API diagnostic
+    - name: Display HTTP diagnostic
       ansible.builtin.debug:
         msg:
+          protocol: HTTP
+          port: "{{ fortigate_http_port }}"
           http_status: "{{ api_response.status | default('NO_RESPONSE') }}"
           request_completed: "{{ api_response.status is defined and api_response.status | int >= 0 }}"
           response_time: "{{ api_response.elapsed | default('unknown') }}"
           connection_error: "{{ api_response.msg | default('No error reported') }}"
 
-    # ========================================================
-    # STEP 5: INTERPRET RESULT
-    # ========================================================
+    # --------------------------------------------------------
+    # STEP 5: VALIDATE AUTHENTICATION
+    # --------------------------------------------------------
 
-    - name: Confirm API authentication
+    - name: Confirm FortiGate API authentication
       ansible.builtin.assert:
         that:
           - api_response.status | default(-1) | int == 200
-        fail_msg: >-
-          FortiGate REST API validation failed.
-          Review TCP connectivity and the sanitized connection error.
+        fail_msg: "FortiGate API request over HTTP failed."
         success_msg: "FortiGate REST API authentication successful."
 
-    # ========================================================
+    # --------------------------------------------------------
     # STEP 6: FINAL RESULT
-    # ========================================================
+    # --------------------------------------------------------
 
-    - name: Display successful validation
+    - name: Display successful result
       ansible.builtin.debug:
         msg:
           - "FortiGate REST API authentication successful."
-          - "FortiGate address: {{ fortigate_host }}"
+          - "Protocol: HTTP"
+          - "Destination: {{ fortigate_host }}:{{ fortigate_http_port }}"
           - "HTTP status: {{ api_response.status }}"
