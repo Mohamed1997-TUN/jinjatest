@@ -22,49 +22,24 @@
 - name: Inspect FortiGate API administrators
   hosts: fortigate_bootstrap_targets
   gather_facts: false
+  connection: local
   serial: 1
 
-  vars:
-    ansible_connection: ansible.netcommon.network_cli
-    ansible_network_os: fortinet.fortios.fortios
-    ansible_command_timeout: 30
-
   tasks:
-    - name: Read FortiGate system identity
-      ansible.netcommon.cli_command:
-        command: get system status
-      register: fortigate_status
-      changed_when: false
-      
-
-    - name: Verify FortiGate serial against NetBox
-      ansible.builtin.assert:
-        that:
-          - serial is defined
-          - serial | length > 0
-          - >-
-            ('Serial-Number: ' ~ serial)
-            in fortigate_status.stdout
-        fail_msg: "FortiGate identity does not match NetBox."
-        success_msg: "FortiGate identity matches NetBox."
-
-    - name: Read configured API administrators
-      ansible.netcommon.cli_command:
-        command: show system api-user
-      register: api_users
+    - name: Read FortiGate identity using SSH
+      ansible.builtin.command:
+        argv:
+          - python3
+          - scripts/inspect_fortigate_api_users.py
+      environment:
+        FGT_HOST: "{{ ansible_host }}"
+        FGT_USERNAME: "{{ ansible_user }}"
+        FGT_PASSWORD: "{{ ansible_password }}"
+        FGT_EXPECTED_SERIAL: "{{ serial }}"
+      register: inspection
       changed_when: false
       no_log: true
 
-    - name: Check whether ansible_api exists
-      ansible.builtin.set_fact:
-        ansible_api_exists: >-
-          {{ 'edit "ansible_api"' in api_users.stdout }}
-
     - name: Display safe inspection result
       ansible.builtin.debug:
-        msg:
-          - "Inventory host: {{ inventory_hostname }}"
-          - "Management IP: {{ ansible_host }}"
-          - "NetBox serial: {{ serial }}"
-          - "FortiGate identity: verified"
-          - "API administrator ansible_api exists: {{ ansible_api_exists }}"
+        msg: "{{ inspection.stdout }}"
