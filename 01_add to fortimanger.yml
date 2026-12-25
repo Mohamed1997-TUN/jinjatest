@@ -1,6 +1,6 @@
-
+```yaml
 ---
-- name: Step 00 - FortiGate Central Management via REST API
+- name: Step 00 - Configure FortiGate Central Management
   hosts: localhost
   gather_facts: false
 
@@ -10,47 +10,51 @@
   vars:
     central_management_endpoint: "/api/v2/cmdb/system/central-management?vdom=root"
 
-    fortigate_api_token: "{{ lookup('env', 'FGT_API_TOKEN') }}"
-
+    # Current test target: dhia-staline
     target_firewall:
       hostname: "dhia-staline"
-      serial: "FGVMEVP1_E5VM0ED"
       management_ip: "192.168.101.135"
-      management_mask: "255.255.255.0"
+      serial: "FGVMEVP1_E5VM0ED"
+
+    fortigate_api_token: "{{ lookup('env', 'FGT_API_TOKEN') }}"
 
   tasks:
 
     # =========================================================
-    # 1. VALIDATE CONFIGURATION
+    # 1. VALIDATE INPUTS
     # =========================================================
 
-    - name: Validate FortiManager and API variables
+    - name: Validate FortiManager variables
       ansible.builtin.assert:
         that:
           - fortimanager_host is defined
           - fortimanager_host | length > 0
           - fortimanager_serial is defined
           - fortimanager_serial | length > 0
+        fail_msg: "FortiManager variables are missing."
+
+    - name: Validate FortiGate API token
+      ansible.builtin.assert:
+        that:
           - fortigate_api_token is defined
           - fortigate_api_token | length > 0
-        fail_msg: "Missing FortiManager configuration or AWX API token."
+        fail_msg: "FGT_API_TOKEN was not injected by the AWX credential."
       no_log: true
 
-    - name: Display onboarding target
+    - name: Display target information
       ansible.builtin.debug:
         msg:
-          - "Firewall: {{ target_firewall.hostname }}"
-          - "Serial: {{ target_firewall.serial }}"
+          - "FortiGate: {{ target_firewall.hostname }}"
           - "Management IP: {{ target_firewall.management_ip }}"
-          - "FortiManager: {{ fortimanager_host }}"
+          - "Serial: {{ target_firewall.serial }}"
+          - "FortiManager IP: {{ fortimanager_host }}"
           - "FortiManager serial: {{ fortimanager_serial }}"
-          - "Protocol: HTTP"
 
     # =========================================================
-    # 2. CHECK REST API AUTHENTICATION
+    # 2. GET CURRENT CONFIGURATION
     # =========================================================
 
-    - name: Query FortiGate Central Management configuration
+    - name: Get current FortiGate Central Management configuration
       ansible.builtin.uri:
         url: "http://{{ target_firewall.management_ip }}{{ central_management_endpoint }}"
         method: GET
@@ -61,63 +65,43 @@
         use_proxy: false
         return_content: true
         timeout: 15
-        status_code:
-          - 200
-          - 401
-          - 403
-          - 404
-          - 500
+        status_code: [200]
       register: central_management_get
       changed_when: false
-      failed_when: false
       no_log: true
 
-    - name: Display sanitized API connectivity result
-      ansible.builtin.debug:
-        msg:
-          - "Firewall: {{ target_firewall.hostname }}"
-          - "HTTP status: {{ central_management_get.status | default(-1) }}"
-          - >-
-            API response:
-            {{
-              'Received'
-              if central_management_get.json is defined
-              else 'No valid JSON response'
-            }}
-
-    - name: Confirm REST API authentication
+    - name: Validate current API response
       ansible.builtin.assert:
         that:
-          - central_management_get.status | default(-1) | int == 200
+          - central_management_get.status | int == 200
           - central_management_get.json is defined
           - central_management_get.json.status | default('') == 'success'
-        fail_msg: >-
-          FortiGate REST API authentication failed.
-          Check AWX credential association, token and trusted host.
+          - central_management_get.json.results is defined
+        fail_msg: "Unable to retrieve valid Central Management configuration."
       no_log: true
 
     # =========================================================
-    # 3. NORMALIZE CURRENT CONFIGURATION
+    # 3. NORMALIZE CURRENT VALUES
     # =========================================================
 
     - name: Normalize current Central Management values
       ansible.builtin.set_fact:
-        current_fmg_type: >-
+        current_type: >-
           {{
             central_management_get.json.results.type
             | default('')
             | string
-            | trim('\\')
-            | trim('"')
+            | replace('\\', '')
+            | replace('"', '')
             | trim
           }}
-        current_fmg_host: >-
+        current_fmg: >-
           {{
             central_management_get.json.results.fmg
             | default('')
             | string
-            | trim('\\')
-            | trim('"')
+            | replace('\\', '')
+            | replace('"', '')
             | trim
           }}
         current_fmg_serial: >-
@@ -125,42 +109,20 @@
             central_management_get.json.results['serial-number']
             | default('')
             | string
-            | trim('\\')
-            | trim('"')
+            | replace('\\', '')
+            | replace('"', '')
             | trim
           }}
 
-    - name: Display normalized current configuration
+    - name: Display current configuration
       ansible.builtin.debug:
         msg:
-          - "Current type: {{ current_fmg_type }}"
-          - "Current FortiManager: {{ current_fmg_host }}"
+          - "Current type: {{ current_type }}"
+          - "Current FortiManager: {{ current_fmg }}"
           - "Current FortiManager serial: {{ current_fmg_serial }}"
 
     # =========================================================
-    # 4. DETERMINE IF CONFIGURATION IS REQUIRED
-    # =========================================================
-
-    - name: Determine whether configuration is required
-      ansible.builtin.set_fact:
-        central_management_needs_update: >-
-          {{
-            current_fmg_type != 'fortimanager'
-            or current_fmg_host != (fortimanager_host | string | trim)
-            or current_fmg_serial != (fortimanager_serial | string | trim)
-          }}
-
-    - name: Display configuration decision
-      ansible.builtin.debug:
-        msg: >-
-          {{
-            'Central Management configuration needs updating.'
-            if central_management_needs_update | bool
-            else 'Central Management is already configured correctly. No PUT required.'
-          }}
-
-    # =========================================================
-    # 5. CONFIGURE FORTIMANAGER
+    # 4. CONFIGURE CENTRAL MANAGEMENT IF REQUIRED
     # =========================================================
 
     - name: Configure FortiGate Central Management
@@ -180,40 +142,27 @@
         use_proxy: false
         return_content: true
         timeout: 15
-        status_code:
-          - 200
-          - 201
+        status_code: [200, 201]
       register: central_management_config
-      changed_when: >-
-        central_management_config.status | default(0) | int in [200, 201]
-      failed_when: false
+      changed_when: true
+      when: >-
+        current_type != 'fortimanager'
+        or current_fmg != (fortimanager_host | string)
+        or current_fmg_serial != (fortimanager_serial | string)
       no_log: true
-      when: central_management_needs_update | bool
 
-    - name: Display configuration request result
+    - name: Display configuration action
       ansible.builtin.debug:
-        msg:
-          - "Firewall: {{ target_firewall.hostname }}"
-          - "Configuration decision: {{ 'Updated' if central_management_needs_update else 'Already correct' }}"
-          - >-
-            HTTP status:
-            {{
-              central_management_config.status | default('Not required')
-              if central_management_needs_update
-              else 'Not required'
-            }}
-
-    - name: Confirm configuration request succeeded
-      ansible.builtin.assert:
-        that:
-          - central_management_config.status | default(0) | int in [200, 201]
-          - central_management_config.json.status | default('') == 'success'
-        fail_msg: "FortiGate Central Management configuration request failed."
-      when: central_management_needs_update | bool
-      no_log: true
+        msg: >-
+          {{
+            'Central Management configuration updated.'
+            if (central_management_config.changed | default(false))
+            else
+            'Configuration already matches the expected values. No update required.'
+          }}
 
     # =========================================================
-    # 6. VERIFY CONFIGURATION
+    # 5. VERIFY CONFIGURATION
     # =========================================================
 
     - name: Verify FortiGate Central Management configuration
@@ -227,39 +176,24 @@
         use_proxy: false
         return_content: true
         timeout: 15
-        status_code:
-          - 200
-          - 401
-          - 403
-          - 404
-          - 500
+        status_code: [200]
       register: central_management_verify
       changed_when: false
-      failed_when: false
       no_log: true
 
     # =========================================================
-    # 7. NORMALIZE VERIFICATION RESPONSE
+    # 6. NORMALIZE VERIFIED VALUES
     # =========================================================
 
     - name: Normalize verified Central Management values
       ansible.builtin.set_fact:
-        verification_http_status: >-
-          {{ central_management_verify.status | default(-1) | int }}
-        verification_api_status: >-
-          {{
-            central_management_verify.json.status
-            | default('')
-            | string
-            | trim
-          }}
         verification_type: >-
           {{
             central_management_verify.json.results.type
             | default('')
             | string
-            | trim('\\')
-            | trim('"')
+            | replace('\\', '')
+            | replace('"', '')
             | trim
           }}
         verification_fmg: >-
@@ -267,36 +201,33 @@
             central_management_verify.json.results.fmg
             | default('')
             | string
-            | trim('\\')
-            | trim('"')
+            | replace('\\', '')
+            | replace('"', '')
             | trim
           }}
-        verification_serial: >-
+        verification_fmg_serial: >-
           {{
             central_management_verify.json.results['serial-number']
             | default('')
             | string
-            | trim('\\')
-            | trim('"')
+            | replace('\\', '')
+            | replace('"', '')
             | trim
           }}
+
+    # =========================================================
+    # 7. DISPLAY SANITIZED DIAGNOSTICS
+    # =========================================================
 
     - name: Display sanitized verification diagnostics
       ansible.builtin.debug:
         msg:
-          - "=========================================="
-          - "FORTIGATE VERIFICATION"
-          - "=========================================="
-          - "Firewall: {{ target_firewall.hostname }}"
-          - "HTTP status: {{ verification_http_status }}"
-          - "API status: {{ verification_api_status }}"
+          - "FortiGate: {{ target_firewall.hostname }}"
+          - "HTTP status: {{ central_management_verify.status }}"
+          - "API status: {{ central_management_verify.json.status | default('Unknown') }}"
           - "Returned type: {{ verification_type }}"
           - "Returned FortiManager: {{ verification_fmg }}"
-          - "Returned FortiManager serial: {{ verification_serial }}"
-          - "Expected type: fortimanager"
-          - "Expected FortiManager: {{ fortimanager_host }}"
-          - "Expected serial: {{ fortimanager_serial }}"
-          - "=========================================="
+          - "Returned FortiManager serial: {{ verification_fmg_serial }}"
 
     # =========================================================
     # 8. ASSERT FINAL CONFIGURATION
@@ -305,30 +236,32 @@
     - name: Assert final Central Management configuration
       ansible.builtin.assert:
         that:
-          - verification_http_status | int == 200
-          - verification_api_status == 'success'
+          - central_management_verify.status | int == 200
+          - central_management_verify.json.status | default('') == 'success'
           - verification_type == 'fortimanager'
-          - verification_fmg == (fortimanager_host | string | trim)
-          - verification_serial == (fortimanager_serial | string | trim)
+          - verification_fmg == (fortimanager_host | string)
+          - verification_fmg_serial == (fortimanager_serial | string)
         fail_msg: >-
           Central Management verification failed.
-          Review the sanitized verification diagnostics.
+          The returned configuration does not match the expected values.
+        success_msg: >-
+          FortiGate Central Management configuration successfully verified.
 
     # =========================================================
     # 9. FINAL RESULT
     # =========================================================
 
-    - name: Display successful integration
+    - name: Display final result
       ansible.builtin.debug:
         msg:
-          - "=========================================="
-          - "FORTIGATE ONBOARDING SUCCESSFUL"
-          - "=========================================="
-          - "Firewall: {{ target_firewall.hostname }}"
+          - "=============================================="
+          - "STEP 00 - CENTRAL MANAGEMENT RESULT"
+          - "=============================================="
+          - "FortiGate: {{ target_firewall.hostname }}"
           - "Serial: {{ target_firewall.serial }}"
           - "Management IP: {{ target_firewall.management_ip }}"
-          - "FortiManager: {{ fortimanager_host }}"
-          - "FortiManager serial: {{ fortimanager_serial }}"
-          - "REST API authentication: SUCCESS"
-          - "Central Management configuration: VERIFIED"
-          - "=========================================="
+          - "FortiManager: {{ verification_fmg }}"
+          - "FortiManager serial: {{ verification_fmg_serial }}"
+          - "STATUS: CONFIGURED AND VERIFIED"
+          - "=============================================="
+```
