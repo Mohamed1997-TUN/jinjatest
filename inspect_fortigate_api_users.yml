@@ -1,0 +1,45 @@
+
+---
+- name: Discover FortiGate targets from NetBox
+  hosts: all
+  gather_facts: false
+
+  tasks:
+    - name: Select active Fortinet firewalls
+      ansible.builtin.group_by:
+        key: fortigate_bootstrap_targets
+      when:
+        - "'fortinet' in (manufacturers | default([]))"
+        - "'firewall' in (device_roles | default([]))"
+        - "'fgtvm' in (device_types | default([]))"
+        - "'fortinet' in (platforms | default([]))"
+        - (status | default({})).get('value', '') == 'active'
+        - ansible_host is defined
+        - ansible_host | length > 0
+        - serial is defined
+        - serial | length > 0
+
+- name: Inspect FortiGate API administrators
+  hosts: fortigate_bootstrap_targets
+  gather_facts: false
+  connection: local
+  serial: 1
+
+  tasks:
+    - name: Read FortiGate identity using SSH
+      ansible.builtin.command:
+        argv:
+          - python3
+          - scripts/inspect_fortigate_api_users.py
+      environment:
+        FGT_HOST: "{{ ansible_host }}"
+        FGT_USERNAME: "{{ ansible_user }}"
+        FGT_PASSWORD: "{{ ansible_password }}"
+        FGT_EXPECTED_SERIAL: "{{ serial }}"
+      register: inspection
+      changed_when: false
+      no_log: true
+
+    - name: Display safe inspection result
+      ansible.builtin.debug:
+        msg: "{{ inspection.stdout }}"

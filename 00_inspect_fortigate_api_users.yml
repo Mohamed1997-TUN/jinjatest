@@ -1,5 +1,9 @@
 
 ---
+# ============================================================
+# PLAY 1: Discover FortiGate targets from NetBox dynamic inventory
+# ============================================================
+
 - name: Discover FortiGate targets from NetBox
   hosts: all
   gather_facts: false
@@ -19,6 +23,10 @@
         - serial is defined
         - serial | length > 0
 
+# ============================================================
+# PLAY 2: Inspect FortiGate API administrators
+# ============================================================
+
 - name: Inspect FortiGate API administrators
   hosts: fortigate_bootstrap_targets
   gather_facts: false
@@ -26,19 +34,70 @@
   serial: 1
 
   tasks:
-    - name: Read FortiGate identity using SSH
+
+    # --------------------------------------------------------
+    # Verify required NetBox and SSH credential variables
+    # --------------------------------------------------------
+
+    - name: Validate required connection variables
+      ansible.builtin.assert:
+        that:
+          - ansible_host is defined
+          - ansible_host | length > 0
+          - ansible_user is defined
+          - ansible_user | length > 0
+          - ansible_password is defined
+          - ansible_password | length > 0
+          - serial is defined
+          - serial | length > 0
+        fail_msg: >-
+          Missing management IP, SSH username, SSH password,
+          or NetBox serial number.
+        success_msg: "Required connection variables are available."
+      no_log: true
+
+    # --------------------------------------------------------
+    # Check Paramiko availability in AWX execution environment
+    # --------------------------------------------------------
+
+    - name: Check Paramiko availability
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "import paramiko; print(paramiko.__version__)"
+      register: paramiko_check
+      changed_when: false
+
+    - name: Display Paramiko version
+      ansible.builtin.debug:
+        msg: "Paramiko version: {{ paramiko_check.stdout }}"
+
+    # --------------------------------------------------------
+    # Read FortiGate identity and inspect API administrators
+    # --------------------------------------------------------
+
+    - name: Read FortiGate identity and API administrators
       ansible.builtin.command:
         argv:
           - python3
           - scripts/inspect_fortigate_api_users.py
-      environment:
-        FGT_HOST: "{{ ansible_host }}"
-        FGT_USERNAME: "{{ ansible_user }}"
-        FGT_PASSWORD: "{{ ansible_password }}"
-        FGT_EXPECTED_SERIAL: "{{ serial }}"
+        stdin: >-
+          {{
+            {
+              'host': ansible_host,
+              'username': ansible_user,
+              'password': ansible_password,
+              'expected_serial': serial
+            } | to_json
+          }}
       register: inspection
       changed_when: false
       no_log: true
+
+    # --------------------------------------------------------
+    # Display safe inspection result
+    # --------------------------------------------------------
 
     - name: Display safe inspection result
       ansible.builtin.debug:
