@@ -1,6 +1,8 @@
 
 ---
+# ============================================================
 # PLAY 1: Discover FortiGate targets from NetBox
+# ============================================================
 
 - name: Discover FortiGate targets from NetBox
   hosts: all
@@ -21,7 +23,9 @@
         - serial is defined
         - serial | length > 0
 
-# PLAY 2: Inspect selected FortiGate devices
+# ============================================================
+# PLAY 2: Diagnose and inspect FortiGate API administrators
+# ============================================================
 
 - name: Inspect FortiGate API administrators
   hosts: fortigate_bootstrap_targets
@@ -30,19 +34,51 @@
   serial: 1
 
   tasks:
+
+    # --------------------------------------------------------
+    # Diagnose connection variables without exposing secrets
+    # --------------------------------------------------------
+
+    - name: Diagnose FortiGate connection variables
+      ansible.builtin.debug:
+        msg:
+          - >-
+            ansible_host valid:
+            {{ ansible_host is defined and
+               (ansible_host | default('') | length > 0) }}
+          - >-
+            ansible_user valid:
+            {{ ansible_user is defined and
+               (ansible_user | default('') | length > 0) }}
+          - >-
+            ansible_password defined:
+            {{ ansible_password is defined }}
+          - >-
+            ansible_password contains value:
+            {{ ansible_password | default('') | length > 0 }}
+          - >-
+            serial valid:
+            {{ serial is defined and
+               (serial | default('') | length > 0) }}
+          - "Configured SSH username: {{ ansible_user | default('not available') }}"
+
+    # --------------------------------------------------------
+    # Validate required connection information
+    # --------------------------------------------------------
+
     - name: Validate required connection information
       ansible.builtin.assert:
         that:
-          - ansible_host is defined
-          - ansible_host | length > 0
-          - ansible_user is defined
-          - ansible_user | length > 0
-          - ansible_password is defined
-          - ansible_password | length > 0
-          - serial is defined
-          - serial | length > 0
-        fail_msg: "Required FortiGate connection information is missing."
-      no_log: true
+          - ansible_host is defined and ansible_host | length > 0
+          - ansible_user is defined and ansible_user | length > 0
+          - ansible_password is defined and ansible_password | length > 0
+          - serial is defined and serial | length > 0
+        fail_msg: "One or more required connection variables are missing."
+        success_msg: "All required connection variables are available."
+
+    # --------------------------------------------------------
+    # Check Paramiko availability in AWX
+    # --------------------------------------------------------
 
     - name: Check Paramiko availability
       ansible.builtin.command:
@@ -57,20 +93,31 @@
       ansible.builtin.debug:
         msg: "Paramiko version: {{ paramiko_check.stdout }}"
 
+    # --------------------------------------------------------
+    # Inspect FortiGate through Paramiko
+    # --------------------------------------------------------
+
     - name: Inspect FortiGate identity and API administrators
       ansible.builtin.command:
         argv:
           - python3
           - scripts/inspect_fortigate_api_users.py
-        stdin: "{{ {
-          'host': ansible_host,
-          'username': ansible_user,
-          'password': ansible_password,
-          'expected_serial': serial
-        } | to_json }}"
+        stdin: >-
+          {{
+            {
+              'host': ansible_host,
+              'username': ansible_user,
+              'password': ansible_password,
+              'expected_serial': serial
+            } | to_json
+          }}
       register: inspection
       changed_when: false
       no_log: true
+
+    # --------------------------------------------------------
+    # Display safe inspection result
+    # --------------------------------------------------------
 
     - name: Display safe inspection result
       ansible.builtin.debug:
