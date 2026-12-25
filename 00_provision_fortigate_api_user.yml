@@ -9,7 +9,6 @@
   gather_facts: false
 
   tasks:
-
     - name: Select FortiGate devices
       ansible.builtin.group_by:
         key: fortigate_api_provision_targets
@@ -33,15 +32,28 @@
 
   vars:
     helper_path: "{{ playbook_dir }}/scripts/provision_fortigate_api_user.py"
-
-    # AWX credential configuration
     awx_credential_type_id: 31
     awx_organization_id: 1
 
   tasks:
 
     # --------------------------------------------------------
-    # STEP 1: VALIDATE INVENTORY AND CREDENTIALS
+    # STEP 1: DIAGNOSTIC - CHECK VARIABLE AVAILABILITY
+    # --------------------------------------------------------
+
+    - name: Check credential and inventory variable availability
+      ansible.builtin.debug:
+        msg:
+          fortigate_ip_available: "{{ ansible_host is defined }}"
+          serial_available: "{{ serial is defined }}"
+          ssh_username_available: "{{ ansible_user is defined }}"
+          ssh_password_available: "{{ ansible_password is defined }}"
+          awx_url_available: "{{ lookup('env', 'AWX_API_URL') | length > 0 }}"
+          awx_username_available: "{{ lookup('env', 'AWX_API_USERNAME') | length > 0 }}"
+          awx_password_available: "{{ lookup('env', 'AWX_API_PASSWORD') | length > 0 }}"
+
+    # --------------------------------------------------------
+    # STEP 2: VALIDATE PREREQUISITES
     # --------------------------------------------------------
 
     - name: Validate provisioning prerequisites
@@ -54,12 +66,11 @@
           - lookup('env', 'AWX_API_URL') | length > 0
           - lookup('env', 'AWX_API_USERNAME') | length > 0
           - lookup('env', 'AWX_API_PASSWORD') | length > 0
-        fail_msg: "Provisioning prerequisites are missing."
-        success_msg: "Provisioning prerequisites validated."
-      no_log: true
+        fail_msg: "One or more provisioning prerequisites are missing."
+        success_msg: "All provisioning prerequisites are available."
 
     # --------------------------------------------------------
-    # STEP 2: VERIFY HELPER SCRIPT EXISTS
+    # STEP 3: CHECK HELPER SCRIPT
     # --------------------------------------------------------
 
     - name: Check provisioning helper exists
@@ -72,13 +83,13 @@
         that:
           - helper_file.stat.exists
           - helper_file.stat.isreg
-        fail_msg: "FortiGate provisioning helper script is missing."
+        fail_msg: "Provisioning helper script is missing."
 
     # --------------------------------------------------------
-    # STEP 3: VERIFY PYTHON PARAMIKO AVAILABILITY
+    # STEP 4: CHECK PARAMIKO
     # --------------------------------------------------------
 
-    - name: Verify Python and Paramiko availability
+    - name: Verify Paramiko availability
       ansible.builtin.command:
         argv:
           - python3
@@ -87,14 +98,14 @@
       register: paramiko_check
       changed_when: false
 
-    - name: Confirm Paramiko availability
+    - name: Validate Paramiko
       ansible.builtin.assert:
         that:
           - paramiko_check.rc == 0
         fail_msg: "Paramiko is unavailable in the execution environment."
 
     # --------------------------------------------------------
-    # STEP 4: PROVISION API USER AND STORE TOKEN IN AWX
+    # STEP 5: PROVISION API USER AND STORE TOKEN IN AWX
     # --------------------------------------------------------
 
     - name: Provision FortiGate API user and store token
@@ -128,7 +139,7 @@
       no_log: true
 
     # --------------------------------------------------------
-    # STEP 5: DISPLAY SANITIZED RESULT
+    # STEP 6: DISPLAY SANITIZED RESULT
     # --------------------------------------------------------
 
     - name: Display provisioning result
@@ -140,7 +151,7 @@
         - provisioning_result.rc == 0
 
     # --------------------------------------------------------
-    # STEP 6: FINAL STATUS
+    # STEP 7: FINAL STATUS
     # --------------------------------------------------------
 
     - name: Confirm provisioning completion
