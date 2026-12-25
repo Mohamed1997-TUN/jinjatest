@@ -1,8 +1,6 @@
 
 ---
-# ============================================================
 # PLAY 1: Discover FortiGate targets from NetBox
-# ============================================================
 
 - name: Discover FortiGate targets from NetBox
   hosts: all
@@ -23,77 +21,30 @@
         - serial is defined
         - serial | length > 0
 
-# ============================================================
-# PLAY 2: Diagnose AWX SSH credentials
-# ============================================================
+# PLAY 2: Inspect selected FortiGate devices
 
-- name: Diagnose FortiGate SSH credential availability
+- name: Inspect FortiGate API administrators
   hosts: fortigate_bootstrap_targets
   gather_facts: false
   connection: local
   serial: 1
 
   tasks:
-
-    # --------------------------------------------------------
-    # Check available variables without exposing secrets
-    # --------------------------------------------------------
-
-    - name: Diagnose SSH credential variable availability
-      ansible.builtin.debug:
-        msg:
-          - "Inventory host: {{ inventory_hostname }}"
-          - "Management IP defined: {{ ansible_host is defined }}"
-          - "ansible_user defined: {{ ansible_user is defined }}"
-          - "ansible_password defined: {{ ansible_password is defined }}"
-          - "ansible_password contains a value: {{ ansible_password | default('') | length > 0 }}"
-          - "ansible_ssh_user defined: {{ ansible_ssh_user is defined }}"
-          - "ansible_ssh_pass defined: {{ ansible_ssh_pass is defined }}"
-          - "NetBox serial defined: {{ serial is defined }}"
-          - "Configured username: {{ ansible_user | default(ansible_ssh_user | default('not available')) }}"
-
-    # --------------------------------------------------------
-    # Diagnose AWX environment variable injection
-    # --------------------------------------------------------
-
-    - name: Diagnose AWX SSH password injection
-      ansible.builtin.debug:
-        msg:
-          - >-
-            SSH_PASSWORD environment variable available:
-            {{ lookup('env', 'SSH_PASSWORD') | length > 0 }}
-          - >-
-            ANSIBLE_PASSWORD environment variable available:
-            {{ lookup('env', 'ANSIBLE_PASSWORD') | length > 0 }}
-          - >-
-            ansible_password variable contains a value:
-            {{ ansible_password | default('') | length > 0 }}
-
-    # --------------------------------------------------------
-    # Validate non-secret connection information
-    # --------------------------------------------------------
-
-    - name: Validate FortiGate inventory information
+    - name: Validate required connection information
       ansible.builtin.assert:
         that:
           - ansible_host is defined
           - ansible_host | length > 0
+          - ansible_user is defined
+          - ansible_user | length > 0
+          - ansible_password is defined
+          - ansible_password | length > 0
           - serial is defined
           - serial | length > 0
-          - >-
-            (ansible_user is defined and ansible_user | length > 0)
-            or
-            (ansible_ssh_user is defined and ansible_ssh_user | length > 0)
-        fail_msg: >-
-          Missing FortiGate management IP, username,
-          or NetBox serial number.
-        success_msg: "FortiGate inventory information is available."
+        fail_msg: "Required FortiGate connection information is missing."
+      no_log: true
 
-    # --------------------------------------------------------
-    # Check Paramiko availability
-    # --------------------------------------------------------
-
-    - name: Check Paramiko availability in AWX
+    - name: Check Paramiko availability
       ansible.builtin.command:
         argv:
           - python3
@@ -106,13 +57,21 @@
       ansible.builtin.debug:
         msg: "Paramiko version: {{ paramiko_check.stdout }}"
 
-    # --------------------------------------------------------
-    # Stop before SSH inspection
-    # --------------------------------------------------------
+    - name: Inspect FortiGate identity and API administrators
+      ansible.builtin.command:
+        argv:
+          - python3
+          - scripts/inspect_fortigate_api_users.py
+        stdin: "{{ {
+          'host': ansible_host,
+          'username': ansible_user,
+          'password': ansible_password,
+          'expected_serial': serial
+        } | to_json }}"
+      register: inspection
+      changed_when: false
+      no_log: true
 
-    - name: Stop diagnostic run before SSH inspection
+    - name: Display safe inspection result
       ansible.builtin.debug:
-        msg: >-
-          Credential diagnostics completed.
-          No FortiGate SSH connection or configuration change
-          was attempted.
+        msg: "{{ inspection.stdout }}"
