@@ -28,7 +28,7 @@ def read_prompt(channel, timeout=30):
         else:
             time.sleep(0.1)
 
-    raise TimeoutError("FortiGate CLI prompt timeout")
+    raise TimeoutError("CLI prompt timeout")
 
 
 def execute_command(channel, command):
@@ -41,7 +41,6 @@ def main():
     channel = None
 
     try:
-        # Read credentials from stdin, never command-line arguments.
         config = json.load(sys.stdin)
 
         host = config["host"]
@@ -50,9 +49,9 @@ def main():
         expected_serial = config["expected_serial"]
 
         if not all([host, username, password, expected_serial]):
-            raise ValueError("Required connection information is missing")
+            raise ValueError("Missing connection information")
 
-        # Lab-only host-key behavior. Use managed known_hosts in production.
+        # Lab only: replace with managed known_hosts in production.
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
         client.connect(
@@ -76,28 +75,23 @@ def main():
 
         read_prompt(channel)
 
-        status_output = execute_command(
-            channel, "get system status"
-        )
+        status = execute_command(channel, "get system status")
 
         serial_match = re.search(
-            r"(?im)^\s*Serial-Number:\s*(.+)$",
-            status_output,
+            r"(?im)^\s*Serial-Number:\s*(.+)$", status
         )
-
         version_match = re.search(
-            r"(?im)^\s*Version:\s*(.+)$",
-            status_output,
+            r"(?im)^\s*Version:\s*(.+)$", status
         )
 
         if not serial_match or not version_match:
-            raise RuntimeError("FortiGate identity could not be read")
+            raise RuntimeError("Could not read FortiGate identity")
 
         actual_serial = serial_match.group(1).strip()
         version = version_match.group(1).strip()
 
         if actual_serial != expected_serial:
-            raise RuntimeError("FortiGate serial does not match NetBox")
+            raise RuntimeError("FortiGate serial mismatch")
 
         api_output = execute_command(
             channel, "show system api-user"
@@ -107,24 +101,21 @@ def main():
             r"(?i)(command parse error|command fail|permission denied)",
             api_output,
         ):
-            raise RuntimeError("FortiGate API-user inspection failed")
+            raise RuntimeError("API administrator inspection failed")
 
-        api_user_exists = bool(
-            re.search(
-                r'(?im)^\s*edit\s+["\']?ansible_api["\']?\s*$',
-                api_output,
-            )
-        )
+        exists = bool(re.search(
+            r'(?im)^\s*edit\s+["\']?ansible_api["\']?\s*$',
+            api_output,
+        ))
 
         print("RESULT: SUCCESS")
         print("SSH authentication: successful")
         print("FortiGate identity: verified")
         print(f"FortiGate version: {version}")
         print(f"FortiGate serial: {actual_serial}")
-        print(f"API administrator ansible_api exists: {api_user_exists}")
+        print(f"API administrator ansible_api exists: {exists}")
 
     except Exception as exc:
-        # Do not print exception messages that might contain sensitive data.
         print(f"RESULT: FAILED ({type(exc).__name__})")
         sys.exit(1)
 
