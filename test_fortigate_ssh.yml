@@ -1,4 +1,3 @@
-```yaml
 ---
 - name: Test FortiGate SSH connectivity
   hosts: localhost
