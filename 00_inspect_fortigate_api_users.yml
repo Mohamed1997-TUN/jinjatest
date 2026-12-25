@@ -35,7 +35,7 @@
         command: get system status
       register: fortigate_status
       changed_when: false
-      no_log: true
+      
 
     - name: Verify FortiGate serial against NetBox
       ansible.builtin.assert:
