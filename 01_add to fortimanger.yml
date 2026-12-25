@@ -1,6 +1,7 @@
 ---
 - name: Step 00 - Configure FortiGate Central Management
   hosts: localhost
+  connection: local
   gather_facts: false
 
   vars_files:
@@ -9,7 +10,6 @@
   vars:
     central_management_endpoint: "/api/v2/cmdb/system/central-management?vdom=root"
 
-    # Current test target: dhia-staline
     target_firewall:
       hostname: "dhia-staline"
       management_ip: "192.168.101.135"
@@ -64,7 +64,8 @@
         use_proxy: false
         return_content: true
         timeout: 15
-        status_code: [200]
+        status_code:
+          - 200
       register: central_management_get
       changed_when: false
       no_log: true
@@ -141,7 +142,9 @@
         use_proxy: false
         return_content: true
         timeout: 15
-        status_code: [200, 201]
+        status_code:
+          - 200
+          - 201
       register: central_management_config
       changed_when: true
       when: >-
@@ -175,7 +178,8 @@
         use_proxy: false
         return_content: true
         timeout: 15
-        status_code: [200]
+        status_code:
+          - 200
       register: central_management_verify
       changed_when: false
       no_log: true
@@ -263,4 +267,3 @@
           - "FortiManager serial: {{ verification_fmg_serial }}"
           - "STATUS: CONFIGURED AND VERIFIED"
           - "=============================================="
-```
